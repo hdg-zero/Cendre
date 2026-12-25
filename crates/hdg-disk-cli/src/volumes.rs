@@ -15,17 +15,17 @@ pub fn list(json: bool) -> Result<()> {
         return Ok(());
     }
     if state.drives.is_empty() && state.other_volumes.is_empty() {
-        println!("Aucun disque publié par UDisks2.");
+        out!("Aucun disque publié par UDisks2.");
     }
     for drive in &state.drives {
-        println!("{}", drive_title(drive));
+        out!("{}", drive_title(drive));
         for volume in &drive.volumes {
             print_volume(volume, 1);
         }
-        println!();
+        out!();
     }
     if !state.other_volumes.is_empty() {
-        println!("Autres volumes");
+        out!("Autres volumes");
         for volume in &state.other_volumes {
             print_volume(volume, 1);
         }
@@ -37,7 +37,7 @@ pub fn mount(query: &str, read_only: bool) -> Result<()> {
     let client = Client::connect()?;
     let state = client.state()?;
     let path = client.mount(state.find_volume(query)?, read_only)?;
-    println!("Monté sur {}", path.display());
+    out!("Monté sur {}", path.display());
     Ok(())
 }
 
@@ -46,7 +46,7 @@ pub fn unmount(query: &str) -> Result<()> {
     let state = client.state()?;
     let volume = state.find_volume(query)?;
     client.unmount(volume)?;
-    println!("{} démonté", volume.display_name());
+    out!("{} démonté", volume.display_name());
     Ok(())
 }
 
@@ -58,8 +58,8 @@ pub fn unlock(query: &str) -> Result<()> {
         bail!("{} n'est pas un volume verrouillé", volume.display_name());
     }
     match client.unlock(volume, read_passphrase(volume)?)? {
-        Some(path) => println!("Déverrouillé et monté sur {}", path.display()),
-        None => println!("Déverrouillé"),
+        Some(path) => out!("Déverrouillé et monté sur {}", path.display()),
+        None => out!("Déverrouillé"),
     }
     Ok(())
 }
@@ -69,7 +69,7 @@ pub fn lock(query: &str) -> Result<()> {
     let state = client.state()?;
     let volume = state.find_volume(query)?;
     client.lock(volume)?;
-    println!("{} verrouillé", volume.display_name());
+    out!("{} verrouillé", volume.display_name());
     Ok(())
 }
 
@@ -78,7 +78,7 @@ pub fn eject(query: &str) -> Result<()> {
     let state = client.state()?;
     let drive = state.find_drive(query)?;
     client.eject(drive)?;
-    println!("{} peut être retiré", drive.name);
+    out!("{} peut être retiré", drive.name);
     Ok(())
 }
 
@@ -101,7 +101,7 @@ pub fn health(query: Option<&str>, refresh: bool, json: bool) -> Result<()> {
             }
             // Un échec sur un disque ne doit pas masquer les autres.
             if let Err(err) = client.refresh_health(drive) {
-                eprintln!("ALERTE   : {err:#}");
+                err!("ALERTE   : {err:#}");
             }
         }
         state = client.state()?;
@@ -203,7 +203,7 @@ fn print_volume(volume: &Volume, depth: usize) {
         VolumeContent::Swap { active: false } => "swap inactif".into(),
         VolumeContent::Other => "sans système de fichiers".into(),
     };
-    println!(
+    out!(
         "{:indent$}{:<width$} {:<12} {:<12} {:>10}  {status}",
         "",
         volume.device.display().to_string(),
@@ -228,13 +228,13 @@ fn print_health(drive: &Drive) {
         } else {
             "non publiée par ce disque"
         };
-        println!("{}\n  Santé          {reason}\n", drive.name);
+        out!("{}\n  Santé          {reason}\n", drive.name);
         return;
     };
-    println!("{}", drive.name);
+    out!("{}", drive.name);
     let row = |label: &str, value: Option<String>| {
         if let Some(value) = value {
-            println!("  {label:<14} {value}");
+            out!("  {label:<14} {value}");
         }
     };
     row("Santé", Some(health.status.label_fr().into()));
@@ -259,7 +259,7 @@ fn print_health(drive: &Drive) {
     );
     row("Secteurs HS", health.bad_sectors.map(|n| n.to_string()));
     row("Lu le", local_time(health.updated_at));
-    println!();
+    out!();
 }
 
 fn local_time(seconds: u64) -> Option<String> {

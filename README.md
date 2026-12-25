@@ -15,7 +15,7 @@
 
 **[Documentation interactive](https://hdg-zero.github.io/hdg-disk/)** · [Télécharger](#-téléchargement--installation) · [Vue d'ensemble](#-pourquoi-hdg-disk-) · [Attribution](#-attribution-en-5-couches) · [CLI](#-utilisation-cli) · [GUI](#-interface-graphique-hdg-disk-gui) · [Volumes](#-volumes--santé-des-disques) · [Sécurité](#-nettoyage-sûr--services)
 
-<img src="docs/images/arborescence.png" alt="Onglet Arborescence : contenu de /usr et treemap synchronisée" width="900" />
+<img src="docs/images/arborescence.png" alt="Onglet Arborescence : contenu du dossier personnel et treemap synchronisée" width="900" />
 
 </div>
 
@@ -98,7 +98,7 @@ cargo build --release --locked --workspace
 | :--- | :--- |
 | **Scanner parallèle `statx`** | `openat` + `RawDir` (`getdents64`) + `statx` sur `crossbeam-deque` — pas de `PathBuf` par fichier, déduplication des liens durs (`stx_nlink > 1`), repli `jwalk`, option `--features io-uring`. |
 | **Pièges Linux gérés** | Respecte `/proc/self/mountinfo` (sous-volumes **btrfs** inclus), distingue **alloué** (`st_blocks × 512`) et **apparent** (images `qcow2`), détecte les **fichiers supprimés encore ouverts** (`/proc/*/fd`). |
-| **15+ détecteurs Arch** | `*/target/` Cargo, `~/.cargo`/`~/.rustup`, `/var/cache/pacman/pkg`, builds AUR (`paru`/`yay`), paquets orphelins, `journald`, `coredump` par binaire, navigateurs, Flatpak OSTree, Docker (socket), Podman, snapshots btrfs (`qgroups` exclusifs), VM `qcow2`, corbeille, `npm`/`pip`/`uv`/`sccache`/`blender`/`godot`. |
+| **15+ détecteurs Arch** | `*/target/` Cargo, `~/.cargo`/`~/.rustup`, `/var/cache/pacman/pkg`, builds AUR (`paru`/`yay`), paquets orphelins, `journald`, `coredump` par binaire, navigateurs, Flatpak OSTree, Docker, Podman, snapshots btrfs (`qgroups` exclusifs), VM `qcow2`, corbeille, `npm`/`pip`/`uv`/`sccache`/`blender`/`godot`. |
 | **Instantanés & Croissance** | Rechargement instantané en **< 300 ms** au lancement (`postcard` + `zstd`), puis historique transactionnel `redb` pour voir **ce qui a grossi** entre deux scans, avec rétention automatique sur un an. |
 | **Nettoyage sûr** | Simulation à blanc par défaut, exécution de la commande exacte affichée, blocage des fichiers système et des paquets pacman, corbeille FreeDesktop par défaut et journal d'audit. |
 | **Volumes et santé** | Montage, déverrouillage LUKS, éjection et santé SMART/NVMe par UDisks2, sans privilège supplémentaire ; si un volume est occupé, les programmes qui le retiennent sont nommés. |
@@ -212,16 +212,20 @@ hdg-disk clean move_to_trash --path ~/.cache/exemple --execute
 hdg-disk-gui [CHEMIN]
 ```
 
-L'interface reprend le thème « Verre noir » de [hdg-hyprland](https://github.com/hdg-zero/hdg-hyprland) : fond noir pur, accent bleu-gris. Elle utilise `inter-font` et `ttf-jetbrains-mono-nerd` si ces paquets sont installés, sinon les polices intégrées.
+<div align="center">
+<img src="docs/images/sources.png" alt="Onglet Sources : répartition par catégorie, puis une ligne par source avec sa taille et son nettoyage" width="900" />
+</div>
+
+L'interface reprend les couleurs « Verre noir » de [hdg-hyprland](https://github.com/hdg-zero/hdg-hyprland) : fond noir pur, accent bleu-gris. Elle n'a ni cadre ni séparateur : les espaces et la taille du texte suffisent à la structurer. Elle utilise `inter-font` et `ttf-jetbrains-mono-nerd` si ces paquets sont installés, sinon les polices intégrées.
 
 | Onglet | Rôle |
 | :--- | :--- |
-| **Sources** | Cartes par catégorie Arch, filtres et boutons *Simuler / Nettoyer* avec modale de confirmation. |
-| **Programmes** | Tableau virtualisé par propriétaire, badge de confiance, delta de croissance et éditeur d'alias XDG (`~/.config/hdg-disk/aliases.toml`). |
-| **Arborescence** | Exploration triée par taille allouée + marquage multiple style `dua`, conservé d'un scan à l'autre et traité en une seule confirmation + **Treemap squarified** interactif synchronisé. |
-| **Croissance** | Comparateur entre scans passés (par programme et par dossier) + courbe multi-séries des principaux propriétaires. |
-| **En direct** | Débits `cgroups v2` + `/proc/<pid>/io` (rafraîchis uniquement lorsque l'onglet est actif — **0 % CPU au repos**), flux `fanotify` et fichiers fantômes. |
-| **Volumes** | Une carte par disque : santé, occupation, montage, déverrouillage, éjection et analyse d'un volume en un clic. |
+| **Sources** | Une ligne par source, filtrable par catégorie. Cliquer la déplie : ce qu'elle contient, l'effet d'un nettoyage et ses éléments. *Nettoyer* simule d'abord, puis demande confirmation. |
+| **Programmes** | Taille et évolution de chaque propriétaire, filtrables par couche. À droite, ses principaux emplacements, et la correction d'une attribution XDG (`~/.config/hdg-disk/aliases.toml`). |
+| **Arborescence** | Dossiers triés par taille allouée et **treemap** synchronisée. Le marquage multiple est conservé d'un scan à l'autre et traité en une seule confirmation. |
+| **Croissance** | Comparaison de deux scans, par programme et par dossier, et courbe des principaux propriétaires. |
+| **En direct** | Débits par application et par processus (relevés seulement quand l'onglet est ouvert : **0 % CPU au repos**), flux `fanotify` et fichiers fantômes. |
+| **Volumes** | Pour chaque disque : santé, occupation, montage, déverrouillage, éjection et analyse d'un volume en un clic. |
 
 ---
 
@@ -250,6 +254,7 @@ Partitionnement et formatage ne sont pas proposés.
 - **Réversible par défaut** : les suppressions utilisateur passent par la corbeille FreeDesktop, celle du dossier personnel (`~/.local/share/Trash`) ou celle du volume (`.Trash-$UID`). L'espace n'est récupéré qu'au vidage. `trash_empty` ne vide que la corbeille personnelle.
 - **Paquets orphelins** : même définition que `pacman -Qdtq` ; une dépendance optionnelle d'un paquet installé n'est pas orpheline.
 - **Snapshots snapper** : `snapper cleanup number` applique la rétention `NUMBER_LIMIT` de chaque configuration.
+- **Affichage sûr** : la CLI neutralise les séquences d'échappement que peut contenir un nom de fichier ou une étiquette de volume.
 - **Journal d'audit** : chaque exécution, réussie ou non, est tracée dans `~/.local/state/hdg-disk/actions.log`, et dans `/var/lib/hdg-disk/actions.log` pour les actions du helper. Si le journal ne peut pas être écrit, le résultat est affiché avec un avertissement.
 - **Confidentialité** : les créateurs observés par `fanotify` (`/var/lib/hdg-disk/observed.zst`) ne sont lisibles que par root ; le helper ne transmet à chacun que ses fichiers et ceux du système.
 
@@ -260,7 +265,7 @@ Activer les services optionnels (sur Arch après installation du paquet) :
 sudo systemctl enable --now hdg-disk-helper.service
 
 # Optionnel : activer aussi fanotify dans le même helper
-echo 'HDG_DISK_FANOTIFY=1' | sudo tee /etc/hdg-disk/helper.conf
+sudo sed -i 's/^HDG_DISK_FANOTIFY=.*/HDG_DISK_FANOTIFY=1/' /etc/hdg-disk/helper.conf
 sudo systemctl restart hdg-disk-helper.service
 ```
 

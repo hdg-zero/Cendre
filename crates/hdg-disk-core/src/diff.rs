@@ -4,8 +4,6 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::tree::ScanTree;
-
 /// Entrée de différence entre deux états.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffEntry {
@@ -25,15 +23,6 @@ pub struct ScanDiff {
     pub total_new_allocated: u64,
     pub total_delta_allocated: i64,
     pub entries: Vec<DiffEntry>,
-}
-
-/// Compare deux `ScanTree` jusqu'à la profondeur `max_depth`.
-pub fn diff_trees(old: &ScanTree, new: &ScanTree, max_depth: usize) -> ScanDiff {
-    let old_map = old.summary_at_depth(max_depth);
-    let new_map = new.summary_at_depth(max_depth);
-    let old_total = old.nodes.first().map(|n| n.allocated_bytes).unwrap_or(0);
-    let new_total = new.nodes.first().map(|n| n.allocated_bytes).unwrap_or(0);
-    diff_maps(&old_map, &new_map, old_total, new_total)
 }
 
 /// Compare deux cartes `chemin -> (allocated, apparent)`.
@@ -78,34 +67,30 @@ pub fn diff_maps(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use crate::tree::{FileKind, ScanTree};
-
     use super::*;
 
     #[test]
-    fn diff_detects_growth_and_shrink() {
-        let mut old = ScanTree::new(PathBuf::from("/data"));
-        let r1 = old.add_root(0, 0, 1);
-        let d1 = old.add_child(r1, b"cache", FileKind::Directory, 0, 0, 1);
-        old.add_child(d1, b"a.bin", FileKind::File, 4096, 4096, 1);
-        old.aggregate_bottom_up();
+    fn diff_detects_growth_shrink_and_removal() {
+        let sizes = |entries: &[(&str, u64)]| -> HashMap<String, (u64, u64)> {
+            entries
+                .iter()
+                .map(|&(path, size)| (path.to_string(), (size, size)))
+                .collect()
+        };
+        let old = sizes(&[
+            ("/data/cache", 4096),
+            ("/data/old", 1024),
+            ("/data/same", 1),
+        ]);
+        let new = sizes(&[("/data/cache", 12288), ("/data/same", 1)]);
 
-        let mut new = ScanTree::new(PathBuf::from("/data"));
-        let r2 = new.add_root(0, 0, 2);
-        let d2 = new.add_child(r2, b"cache", FileKind::Directory, 0, 0, 2);
-        new.add_child(d2, b"a.bin", FileKind::File, 4096, 4096, 2);
-        new.add_child(d2, b"b.bin", FileKind::File, 8192, 8192, 2);
-        new.aggregate_bottom_up();
-
-        let diff = diff_trees(&old, &new, 2);
-        assert_eq!(diff.total_delta_allocated, 8192);
-        let cache_diff = diff
+        let diff = diff_maps(&old, &new, 5121, 12289);
+        assert_eq!(diff.total_delta_allocated, 7168);
+        let deltas: Vec<(&str, i64)> = diff
             .entries
             .iter()
-            .find(|e| e.path == "/data/cache")
-            .unwrap();
-        assert_eq!(cache_diff.delta_allocated, 8192);
+            .map(|entry| (entry.path.as_str(), entry.delta_allocated))
+            .collect();
+        assert_eq!(deltas, [("/data/cache", 8192), ("/data/old", -1024)]);
     }
 }

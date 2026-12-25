@@ -2,6 +2,47 @@
 
 Format [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon [SemVer](https://semver.org/lang/fr/).
 
+## [0.5.0] - 2026-12-25
+
+### Modifié
+
+- Interface redessinée, plus sobre : plus de cadres, de séparateurs ni de badges, moins de texte, et les mêmes composants partout.
+- Sources : une liste unique. Une ligne se déplie pour montrer le contenu, l'effet du nettoyage et chaque élément. « Nettoyer » traite toute la source, « Nettoyer » sur un élément ne traite que lui.
+- Programmes : la répartition par couche sert de filtre.
+- L'Arborescence reste dans le dossier ouvert après un nouveau scan. La treemap réunit les plus petits éléments au lieu de les omettre.
+- Demander un autre dossier pendant un scan annule celui en cours et lance le nouveau.
+- Le journal affiche le titre des actions et l'heure locale.
+- Export `ncdu` écrit au fil du parcours, sans copie de l'arbre en mémoire.
+- Les marqueurs de projet sont lus dans l'arbre déjà scanné, sans nouvel accès au disque.
+- Les créateurs observés par fanotify sont enregistrés toutes les 60 s au lieu de 2 s.
+- Les couches d'attribution ne sont plus numérotées dans l'affichage. Le cache pacman change de format et est recalculé au premier lancement.
+
+### Corrigé
+
+- Un scan annulé remplaçait les résultats par un arbre partiel. Les résultats précédents sont maintenant conservés.
+- `/home` pouvait être ignoré lorsqu'il est monté à la demande par systemd.
+- Les snapshots btrfs comptaient aussi le système en service.
+- Un dossier `target/` imbriqué était compté deux fois, et les paquets de `node_modules` étaient listés comme des projets.
+- Les fichiers supprimés d'un `tmpfs` étaient comptés comme de l'espace disque.
+- L'export `ncdu` comptait plusieurs fois la taille des dossiers.
+- Un seul navigateur ou éditeur ouvert était vérifié avant de toucher un dossier partagé par plusieurs.
+- Enregistrer un alias pouvait remplacer un fichier `aliases.toml` invalide.
+- Le compactage d'une image `qcow2` la retirait de la liste comme si elle avait été supprimée.
+- Sans variation, la Croissance annonçait de l'espace libéré, et l'évolution d'un dossier pouvait s'afficher sur un autre.
+- Onglet En direct : les relevés ne bloquent plus l'interface, et un refus de Polkit ne fait plus revenir la demande en boucle.
+- Un scan que le disque plein ou les droits empêchent d'enregistrer est signalé.
+- Le helper reste joignable pendant un nettoyage, et se dit inactif si la surveillance fanotify s'arrête.
+- L'unité du helper n'active plus `ProtectKernelModules`, qui gênait les hooks de `pacman` lors du retrait des paquets orphelins.
+
+### Sécurité
+
+- La CLI neutralise les séquences d'échappement contenues dans les noms affichés.
+- `history.redb` n'est lisible que par son propriétaire.
+
+### Supprimé
+
+- Lecture directe du socket de Docker, remplacée par `docker system df`.
+
 ## [0.4.0] - 2026-12-24
 
 ### Ajouté
@@ -106,6 +147,7 @@ Format [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon 
 
 Voir les [versions publiées](https://github.com/hdg-zero/hdg-disk/releases).
 
+[0.5.0]: https://github.com/hdg-zero/hdg-disk/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hdg-zero/hdg-disk/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/hdg-zero/hdg-disk/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/hdg-zero/hdg-disk/compare/ab1fc84...v0.3.0

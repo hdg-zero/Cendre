@@ -94,6 +94,11 @@ impl CleanupActionId {
         )
     }
 
+    /// Vrai si l'action fait disparaître son chemin cible ; le compactage qcow2 garde l'original.
+    pub fn removes_target(self) -> bool {
+        self.takes_path() && self != Self::Qcow2Compact
+    }
+
     /// Actions système sans chemin libre autorisées dans le helper root (`hdg-disk-helper`).
     pub fn allowed_in_root_helper(self) -> bool {
         matches!(

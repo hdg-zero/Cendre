@@ -6,6 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 use anyhow::Result;
+use hdg_disk_core::xdg_dir;
 use serde::{Deserialize, Serialize};
 
 /// Journal du helper root, dans son `StateDirectory` : `/root` y est en lecture seule.
@@ -39,12 +40,8 @@ impl ActionLog {
 
     /// Journal de l'utilisateur courant (`~/.local/state/hdg-disk/actions.log`).
     pub fn default_user() -> Self {
-        let state_home = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
         Self {
-            path: state_home.join("hdg-disk/actions.log"),
+            path: xdg_dir("XDG_STATE_HOME", ".local/state").join("hdg-disk/actions.log"),
         }
     }
 

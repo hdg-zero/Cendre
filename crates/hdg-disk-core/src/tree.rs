@@ -54,15 +54,6 @@ impl Confidence {
     }
 }
 
-/// Type de delta pour les mises à jour incrémentales (démon fanotify).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeltaKind {
-    CreatedFile,
-    CreatedDir,
-    Modified,
-    Deleted,
-}
-
 /// Nœud compact (56 octets alignés).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Node {
@@ -252,6 +243,23 @@ impl ScanTree {
         }
     }
 
+    /// Taille `(allouée, apparente)` du nœud seul, sans celle de ses enfants.
+    pub fn own_size(&self, id: NodeId) -> (u64, u64) {
+        let Some(node) = self.get(id) else {
+            return (0, 0);
+        };
+        self.children(id).fold(
+            (node.allocated_bytes, node.apparent_bytes),
+            |(allocated, apparent), child| {
+                let child = &self.nodes[child.0 as usize];
+                (
+                    allocated.saturating_sub(child.allocated_bytes),
+                    apparent.saturating_sub(child.apparent_bytes),
+                )
+            },
+        )
+    }
+
     /// Enfants directs triés par taille allouée décroissante, puis nom.
     pub fn sorted_children(&self, id: NodeId) -> Vec<NodeId> {
         let mut list: Vec<NodeId> = self.children(id).collect();
@@ -261,7 +269,7 @@ impl ScanTree {
             nb.allocated_bytes
                 .cmp(&na.allocated_bytes)
                 .then_with(|| nb.apparent_bytes.cmp(&na.apparent_bytes))
-                .then_with(|| self.node_name(a).cmp(&self.node_name(b)))
+                .then_with(|| self.node_name_bytes(a).cmp(self.node_name_bytes(b)))
         });
         list
     }
@@ -278,14 +286,9 @@ impl ScanTree {
         let mut cur = NodeId::ROOT;
         for comp in rel.components() {
             let target = comp.as_os_str().as_encoded_bytes();
-            let mut found = None;
-            for child in self.children(cur) {
-                if self.node_name_bytes(child) == target {
-                    found = Some(child);
-                    break;
-                }
-            }
-            cur = found?;
+            cur = self
+                .children(cur)
+                .find(|&child| self.node_name_bytes(child) == target)?;
         }
         Some(cur)
     }
@@ -372,115 +375,6 @@ impl ScanTree {
         dirs.truncate(limit);
         dirs
     }
-
-    /// Met à jour incrémentalement l'arbre suite à un événement fanotify.
-    /// Retourne `true` si l'arbre a été modifié.
-    pub fn apply_delta_event(
-        &mut self,
-        path: &Path,
-        kind: DeltaKind,
-        delta_allocated: i64,
-        delta_apparent: i64,
-        mtime: i64,
-    ) -> bool {
-        if self.nodes.is_empty() {
-            return false;
-        }
-        match kind {
-            DeltaKind::Modified => {
-                if let Some(id) = self.find_path(path) {
-                    self.propagate_delta(id, delta_allocated, delta_apparent, mtime);
-                    return true;
-                }
-                false
-            }
-            DeltaKind::CreatedFile | DeltaKind::CreatedDir => {
-                if let Some(id) = self.find_path(path) {
-                    self.propagate_delta(id, delta_allocated, delta_apparent, mtime);
-                    return true;
-                }
-                let Some(parent_path) = path.parent() else {
-                    return false;
-                };
-                let Some(parent_id) = self.find_path(parent_path) else {
-                    return false;
-                };
-                let Some(file_name) = path.file_name() else {
-                    return false;
-                };
-                let file_kind = if kind == DeltaKind::CreatedDir {
-                    FileKind::Directory
-                } else {
-                    FileKind::File
-                };
-                let alloc = delta_allocated.max(0) as u64;
-                let app = delta_apparent.max(0) as u64;
-                self.add_child(
-                    parent_id,
-                    file_name.as_encoded_bytes(),
-                    file_kind,
-                    alloc,
-                    app,
-                    mtime,
-                );
-                self.propagate_delta(parent_id, alloc as i64, app as i64, mtime);
-                true
-            }
-            DeltaKind::Deleted => {
-                let Some(id) = self.find_path(path) else {
-                    return false;
-                };
-                if id == NodeId::ROOT {
-                    return false;
-                }
-                let node = self.nodes[id.0 as usize];
-                let alloc_delta = -(node.allocated_bytes as i64);
-                let app_delta = -(node.apparent_bytes as i64);
-                let parent_id = NodeId(node.parent);
-                self.detach_child(parent_id, id);
-                self.propagate_delta(parent_id, alloc_delta, app_delta, mtime);
-                true
-            }
-        }
-    }
-
-    fn detach_child(&mut self, parent: NodeId, target: NodeId) {
-        let mut prev = NodeId::NONE;
-        let mut cur = NodeId(self.nodes[parent.0 as usize].first_child);
-        while !cur.is_none() {
-            let next = NodeId(self.nodes[cur.0 as usize].next_sibling);
-            if cur == target {
-                if prev.is_none() {
-                    self.nodes[parent.0 as usize].first_child = next.0;
-                } else {
-                    self.nodes[prev.0 as usize].next_sibling = next.0;
-                }
-                self.nodes[target.0 as usize].next_sibling = NodeId::NONE.0;
-                break;
-            }
-            prev = cur;
-            cur = next;
-        }
-    }
-
-    fn propagate_delta(
-        &mut self,
-        start: NodeId,
-        delta_allocated: i64,
-        delta_apparent: i64,
-        mtime: i64,
-    ) {
-        let mut cur = start;
-        while !cur.is_none() {
-            let n = &mut self.nodes[cur.0 as usize];
-            n.allocated_bytes = n.allocated_bytes.saturating_add_signed(delta_allocated);
-            n.apparent_bytes = n.apparent_bytes.saturating_add_signed(delta_apparent);
-            if mtime > n.mtime {
-                n.mtime = mtime;
-            }
-            cur = NodeId(n.parent);
-        }
-    }
 }
 
 /// Itérateur sur les enfants directs d'un `NodeId`.
@@ -516,33 +410,36 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_and_delta_updates() {
+    fn aggregation_keeps_own_sizes() {
         let mut tree = ScanTree::new(PathBuf::from("/tmp/root"));
         let root = tree.add_root(4096, 4096, 100);
-        let dir_a = tree.add_child(root, b"a", FileKind::Directory, 4096, 4096, 100);
-        let _f1 = tree.add_child(dir_a, b"f1.bin", FileKind::File, 8192, 10000, 100);
-        let _f2 = tree.add_child(root, b"f2.bin", FileKind::File, 4096, 4096, 100);
+        let dir = tree.add_child(root, b"a", FileKind::Directory, 4096, 4096, 100);
+        let file = tree.add_child(dir, b"f1.bin", FileKind::File, 8192, 10000, 100);
+        tree.add_child(root, b"f2.bin", FileKind::File, 4096, 4096, 100);
         tree.aggregate_bottom_up();
 
-        assert_eq!(tree.get(dir_a).unwrap().allocated_bytes, 12288);
+        assert_eq!(tree.get(dir).unwrap().allocated_bytes, 12288);
         assert_eq!(tree.get(root).unwrap().allocated_bytes, 20480);
         assert_eq!(tree.get(root).unwrap().entry_count, 3);
+        assert_eq!(tree.own_size(root), (4096, 4096));
+        assert_eq!(tree.own_size(dir), (4096, 4096));
+        assert_eq!(tree.own_size(file), (8192, 10000));
+        assert_eq!(tree.find_path(Path::new("/tmp/root/a/f1.bin")), Some(file));
+        assert_eq!(tree.find_path(Path::new("/tmp/root/a/absent")), None);
+    }
 
-        assert!(tree.apply_delta_event(
-            Path::new("/tmp/root/a/f3.bin"),
-            DeltaKind::CreatedFile,
-            4096,
-            2048,
-            200,
-        ));
-        assert_eq!(tree.get(root).unwrap().allocated_bytes, 24576);
-        assert!(tree.apply_delta_event(
-            Path::new("/tmp/root/a/f3.bin"),
-            DeltaKind::Deleted,
-            0,
-            0,
-            201,
-        ));
-        assert_eq!(tree.get(root).unwrap().allocated_bytes, 20480);
+    #[test]
+    fn children_are_sorted_by_size_then_name() {
+        let mut tree = ScanTree::new(PathBuf::from("/r"));
+        let root = tree.add_root(0, 0, 0);
+        for (name, size) in [("b", 1), ("a", 1), ("c", 2)] {
+            tree.add_child(root, name.as_bytes(), FileKind::File, size, size, 0);
+        }
+        let names: Vec<String> = tree
+            .sorted_children(root)
+            .into_iter()
+            .map(|id| tree.node_name(id))
+            .collect();
+        assert_eq!(names, ["c", "a", "b"]);
     }
 }

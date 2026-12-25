@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,12 @@ pub struct OpenDeletedReport {
     pub files: Vec<OpenDeletedFile>,
     pub total_allocated_bytes: u64,
     pub unreadable_pids: usize,
+}
+
+/// Un fichier de tmpfs (memfd, `/dev/shm`) occupe la mémoire, pas le disque.
+fn is_in_memory(path: &Path) -> bool {
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    rustix::fs::statfs(path).is_ok_and(|stats| stats.f_type as u64 == TMPFS_MAGIC)
 }
 
 /// Scanne `/proc/*/fd` pour recenser les fichiers supprimés encore ouverts.
@@ -63,22 +69,14 @@ pub fn scan_open_deleted() -> OpenDeletedReport {
                 continue;
             };
             let target_str = target.to_string_lossy();
-            if !target_str.ends_with(" (deleted)") {
+            let Some(path) = target_str.strip_suffix(" (deleted)") else {
                 continue;
-            }
-            // Ignorer les pseudo-descripteurs anonymes du noyau (pipe, socket, anon_inode).
-            if target_str.starts_with("anon_inode:")
-                || target_str.starts_with("pipe:")
-                || target_str.starts_with("socket:")
-                || target_str.starts_with("/memfd:")
-            {
-                continue;
-            }
-
+            };
             let Ok(meta) = fs::metadata(&fd_path) else {
                 continue;
             };
-            if !meta.is_file() {
+            // `nlink` écarte un fichier bien présent dont le nom se termine par « (deleted) ».
+            if !meta.is_file() || meta.nlink() != 0 || is_in_memory(&fd_path) {
                 continue;
             }
             let dev = meta.dev();
@@ -94,7 +92,7 @@ pub fn scan_open_deleted() -> OpenDeletedReport {
                 pid,
                 comm: comm.clone(),
                 exe: exe.clone(),
-                path: target_str.trim_end_matches(" (deleted)").to_string(),
+                path: path.to_string(),
                 allocated_bytes: allocated,
                 apparent_bytes: apparent,
                 inode: ino,
@@ -116,7 +114,10 @@ mod tests {
 
     #[test]
     fn detects_unlinked_open_file() {
-        let dir = tempfile::tempdir().unwrap();
+        // `/var/tmp` est sur disque, contrairement à `/tmp` sur Arch.
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let kept = dir.path().join("present (deleted)");
+        let _kept_open = fs::File::create(&kept).unwrap();
         let file_path = dir.path().join("ghost.bin");
         let mut f = fs::File::create(&file_path).unwrap();
         let data = vec![b'x'; 64 * 1024];
@@ -134,6 +135,7 @@ mod tests {
             "le fichier supprimé ouvert doit être détecté"
         );
         assert!(found.unwrap().allocated_bytes >= 64 * 1024);
+        assert!(!report.files.iter().any(|f| f.path.ends_with("/present")));
         drop(f);
     }
 }

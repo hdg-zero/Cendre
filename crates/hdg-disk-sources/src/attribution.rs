@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use hdg_disk_core::{Confidence, FileKind, NodeId, ScanTree};
 use serde::{Deserialize, Serialize};
 
-use crate::detectors::SourceFinding;
+use crate::command::SystemCommandRunner;
+use crate::detectors::{DetectorContext, SourceFinding, run_all_detectors};
 use crate::markers::detect_project_marker;
 use crate::pacman::PacmanDb;
 use crate::xdg::XdgResolver;
@@ -25,11 +26,11 @@ pub enum OwnerLayer {
 impl OwnerLayer {
     pub fn label_fr(self) -> &'static str {
         match self {
-            Self::Pacman => "1. Paquet pacman",
-            Self::KnownSource => "2. Source connue",
-            Self::ProjectMarker => "3. Marqueur projet",
-            Self::Xdg => "4. Chemin XDG",
-            Self::Observed => "5. Observé (fanotify)",
+            Self::Pacman => "Paquet pacman",
+            Self::KnownSource => "Source connue",
+            Self::ProjectMarker => "Projet",
+            Self::Xdg => "Application",
+            Self::Observed => "Observé (fanotify)",
             Self::Orphan => "Orphelin",
         }
     }
@@ -103,6 +104,20 @@ impl OwnerRegistry {
     }
 }
 
+/// Recherche les sources connues dans `tree`, puis attribue chacun de ses nœuds.
+pub fn analyze_tree(
+    tree: &mut ScanTree,
+    pacman: &PacmanDb,
+    observed_creators: &HashMap<String, String>,
+) -> (Vec<SourceFinding>, AttributionReport) {
+    let runner = SystemCommandRunner::default();
+    let ctx = DetectorContext::system(tree.root_path.clone(), pacman, Some(tree), &runner);
+    let findings = run_all_detectors(&ctx);
+    let xdg = XdgResolver::load(&ctx.home, pacman);
+    let report = attribute_tree(tree, pacman, &findings, &xdg, observed_creators);
+    (findings, report)
+}
+
 /// Attribue chaque nœud de `tree` selon les 5 couches du dossier de conception.
 pub fn attribute_tree(
     tree: &mut ScanTree,
@@ -129,6 +144,9 @@ pub fn attribute_tree(
     let mut dir_paths: HashMap<u32, PathBuf> = HashMap::new();
     let mut scratch_path = PathBuf::new();
     let mut node_layers: Vec<OwnerLayer> = vec![OwnerLayer::Orphan; n];
+    // Contenu d'une source connue ou d'un dossier régénérable : chaque paquet de `node_modules`
+    // porte un manifeste sans être pour autant un projet.
+    let mut is_artifact: Vec<bool> = vec![false; n];
     let has_observed = !observed_creators.is_empty();
 
     for idx in 0..n {
@@ -151,16 +169,18 @@ pub fn attribute_tree(
             &scratch_path
         };
 
-        let (inherited_owner, inherited_layer, inherited_conf) = if idx == 0 {
-            (u32::MAX, OwnerLayer::Orphan, Confidence::None)
+        let (inherited_owner, inherited_layer, inherited_conf, in_artifact) = if idx == 0 {
+            (u32::MAX, OwnerLayer::Orphan, Confidence::None, false)
         } else {
             let p_idx = node.parent as usize;
             (
                 tree.nodes[p_idx].owner_id,
                 node_layers[p_idx],
                 tree.nodes[p_idx].confidence,
+                is_artifact[p_idx],
             )
         };
+        is_artifact[idx] = in_artifact;
 
         // Déterminer une attribution directe sur ce nœud, dans l'ordre des 5 couches.
         let mut direct: Option<(String, OwnerLayer, Confidence, bool)> = None;
@@ -179,6 +199,7 @@ pub fn attribute_tree(
         if direct.is_none()
             && let Some(prog) = source_paths.get(path)
         {
+            is_artifact[idx] = true;
             direct = Some((
                 prog.clone(),
                 OwnerLayer::KnownSource,
@@ -190,8 +211,10 @@ pub fn attribute_tree(
         // Couche 3 : marqueur de projet sur un répertoire.
         if direct.is_none()
             && is_dir
-            && let Some(marker) = detect_project_marker(path)
+            && !in_artifact
+            && let Some(marker) = detect_project_marker(tree, id, path)
         {
+            is_artifact[idx] = marker.is_artifact_dir;
             direct = Some((
                 marker.owner_label,
                 OwnerLayer::ProjectMarker,
@@ -200,9 +223,10 @@ pub fn attribute_tree(
             ));
         }
 
-        // Couche 4 : chemin XDG.
+        // Couche 4 : chemin XDG. Sous une application non reconnue, la réponse serait la même.
         if direct.is_none()
             && inherited_layer == OwnerLayer::Orphan
+            && (idx == 0 || xdg.is_app_root(path))
             && let Some(res) = xdg.resolve_path(path)
         {
             direct = Some((res.owner, OwnerLayer::Xdg, res.confidence, false));
@@ -247,20 +271,7 @@ pub fn attribute_tree(
 
     for (idx, &node) in tree.nodes.iter().enumerate() {
         let id = NodeId(idx as u32);
-        let (child_alloc, child_app) = if node.kind == FileKind::Directory {
-            tree.children(id).fold((0u64, 0u64), |(a, p), cid| {
-                let cn = tree.nodes[cid.0 as usize];
-                (
-                    a.saturating_add(cn.allocated_bytes),
-                    p.saturating_add(cn.apparent_bytes),
-                )
-            })
-        } else {
-            (0, 0)
-        };
-
-        let own_alloc = node.allocated_bytes.saturating_sub(child_alloc);
-        let own_app = node.apparent_bytes.saturating_sub(child_app);
+        let (own_alloc, own_app) = tree.own_size(id);
 
         if node.owner_id == u32::MAX {
             orphan_bytes = orphan_bytes.saturating_add(own_alloc);
@@ -326,8 +337,6 @@ pub fn attribute_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::SystemCommandRunner;
-    use crate::detectors::{DetectorContext, run_all_detectors};
     use hdg_disk_core::{ScanOptions, scan};
     use std::fs;
 
@@ -351,6 +360,16 @@ mod tests {
         )
         .unwrap();
         fs::write(cargo_proj.join("target/app.bin"), vec![2u8; 32 * 1024]).unwrap();
+
+        // Un paquet de node_modules n'est pas un projet
+        let web = home.join("Projets/web");
+        fs::create_dir_all(web.join("node_modules/lodash")).unwrap();
+        fs::write(web.join("package.json"), r#"{"name":"web"}"#).unwrap();
+        fs::write(
+            web.join("node_modules/lodash/package.json"),
+            r#"{"name":"lodash"}"#,
+        )
+        .unwrap();
 
         // Couche 2 : cache navigateur (.mozilla -> BrowsersDetector)
         fs::create_dir_all(home.join(".cache/mozilla")).unwrap();
@@ -414,6 +433,9 @@ mod tests {
 
         let report = attribute_tree(&mut tree, &db, &findings, &xdg, &observed);
 
+        let has_program = |name: &str| report.programs.iter().any(|p| p.name == name);
+        assert!(has_program("npm (web)"));
+        assert!(!has_program("projet node: lodash"));
         assert!(
             report
                 .programs

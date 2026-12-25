@@ -5,17 +5,17 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use hdg_disk_core::{format_bytes, parse_size};
+use hdg_disk_core::{format_bytes, home_dir, parse_size};
 
 use super::CleanupRequest;
 use super::catalog::CleanupActionId;
 use super::protect::{active_warning_for_path, is_protected_path};
 use super::trash::{empty_trash, home_trash_dir, move_to_xdg_trash, remove_any};
-use crate::command::{CommandOutput, CommandRunner, SystemCommandRunner};
+use crate::command::{CommandOutput, CommandRunner, PARSABLE_LOCALE, SystemCommandRunner};
 use crate::detectors::measure_dir_fs;
 use crate::pacman::PacmanDb;
 
@@ -47,8 +47,11 @@ impl CommandSpec {
     }
 
     fn run(&self) -> Result<(bool, String)> {
+        // Sans entrée standard, un outil qui poserait une question échoue au lieu de bloquer.
         let out = Command::new(self.program)
             .args(&self.args)
+            .env("LC_ALL", PARSABLE_LOCALE)
+            .stdin(Stdio::null())
             .output()
             .with_context(|| format!("impossible d'exécuter {}", self.program))?;
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -197,7 +200,7 @@ impl ActionPlan {
                 };
                 (
                     operation,
-                    Some(home_dir()?.join(cache)),
+                    Some(home_dir().join(cache)),
                     "Purge du cache de builds AUR".into(),
                 )
             }
@@ -233,7 +236,7 @@ impl ActionPlan {
             }
             CleanupActionId::CargoGc => (
                 single("cargo-cache", &["cache", "-a"]),
-                Some(home_dir()?.join(".cargo/registry")),
+                Some(home_dir().join(".cargo/registry")),
                 "Nettoyage du cache Cargo".into(),
             ),
             CleanupActionId::UserCacheTrash | CleanupActionId::MoveToTrash => {
@@ -318,7 +321,7 @@ impl ActionPlan {
                 )
             }
             CleanupActionId::TrashEmpty => {
-                let trash = home_trash_dir()?;
+                let trash = home_trash_dir();
                 (
                     Operation::EmptyTrash(trash.clone()),
                     Some(trash),
@@ -548,12 +551,6 @@ fn parse_reclaimed_space(output: &str) -> Option<u64> {
         .rev()
         .find_map(|line| line.trim().strip_prefix("Total reclaimed space:"))
         .and_then(|size| parse_size(size.trim()))
-}
-
-fn home_dir() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .context("HOME introuvable")
 }
 
 fn tool_in_path(program: &str) -> bool {

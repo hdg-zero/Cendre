@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use crossbeam_deque::{Injector, Steal, Worker};
 use rustix::fd::AsFd;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, RawDir, StatxFlags, openat, statx};
@@ -38,7 +38,6 @@ pub struct ScanOptions {
     pub one_file_system: bool,
     pub threads: usize,
     pub backend: ScannerBackend,
-    pub follow_symlinks: bool,
     pub exclude_paths: Vec<PathBuf>,
 }
 
@@ -52,7 +51,6 @@ impl ScanOptions {
             one_file_system: true,
             threads,
             backend: ScannerBackend::Statx,
-            follow_symlinks: false,
             exclude_paths: Vec::new(),
         }
     }
@@ -110,6 +108,8 @@ struct EntryStat {
 }
 
 /// Lance un scan disque selon `options` et alimente `progress`.
+///
+/// Un scan annulé est une erreur : un arbre partiel fausserait les tailles et l'historique.
 pub fn scan(options: &ScanOptions, progress: Option<&Arc<ScanProgress>>) -> Result<ScanTree> {
     let start = Instant::now();
     let canonical_root = std::fs::canonicalize(&options.root)
@@ -122,6 +122,9 @@ pub fn scan(options: &ScanOptions, progress: Option<&Arc<ScanProgress>>) -> Resu
         ScannerBackend::IoUring => scan_io_uring(&canonical_root, options, progress)?,
     };
 
+    if progress.is_some_and(|p| p.is_cancelled()) {
+        bail!("scan interrompu");
+    }
     tree.aggregate_bottom_up();
     tree.scan_duration_ms = start.elapsed().as_millis() as u64;
     Ok(tree)
@@ -141,12 +144,9 @@ fn pack_dev(major: u32, minor: u32) -> u64 {
     ((major as u64) << 32) | (minor as u64)
 }
 
-fn statx_flags(follow_symlinks: bool) -> AtFlags {
-    let mut flags = AtFlags::STATX_DONT_SYNC;
-    if !follow_symlinks {
-        flags |= AtFlags::SYMLINK_NOFOLLOW;
-    }
-    flags
+/// Sans suivre les liens, sans attendre un serveur distant ni déclencher un montage automatique.
+fn statx_flags() -> AtFlags {
+    AtFlags::STATX_DONT_SYNC | AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT
 }
 
 fn statx_mask() -> StatxFlags {
@@ -166,13 +166,8 @@ fn scan_statx(
     let mounts = MountTable::load();
     let root_mount = mounts.mount_for_path(root).cloned();
 
-    let root_st = statx(
-        CWD,
-        root,
-        statx_flags(options.follow_symlinks),
-        statx_mask(),
-    )
-    .with_context(|| format!("statx impossible sur {}", root.display()))?;
+    let root_st = statx(CWD, root, statx_flags(), statx_mask())
+        .with_context(|| format!("statx impossible sur {}", root.display()))?;
 
     let mut initial_tree = ScanTree::new(root.to_path_buf());
     let root_id = initial_tree.add_root(
@@ -294,7 +289,7 @@ fn process_dir_statx(
 
     let mut entries: Vec<EntryStat> = Vec::with_capacity(64);
     let mut raw_dir = RawDir::new(fd.as_fd(), dir_buf);
-    let s_flags = statx_flags(options.follow_symlinks);
+    let s_flags = statx_flags();
     let s_mask = statx_mask();
 
     while let Some(entry_res) = raw_dir.next() {
@@ -380,7 +375,6 @@ fn commit_entries(
     // Préparer la déduplication des liens durs hors verrou de l'arbre.
     let mut prepared: Vec<(EntryStat, bool, Option<PathBuf>)> = Vec::with_capacity(entries.len());
     for mut item in entries {
-        batch_inodes += 1;
         let mut child_path_opt = None;
         if item.kind == FileKind::Directory {
             let child_path = dir_path.join(OsStr::from_bytes(&item.name));
@@ -410,6 +404,7 @@ fn commit_entries(
                 }
             }
         }
+        batch_inodes += 1;
         batch_alloc = batch_alloc.saturating_add(item.allocated);
         let is_dir = item.kind == FileKind::Directory;
         prepared.push((item, is_dir, child_path_opt));
@@ -491,7 +486,7 @@ fn scan_jwalk(
 
     let walker = jwalk::WalkDir::new(root)
         .skip_hidden(false)
-        .follow_links(options.follow_symlinks)
+        .follow_links(false)
         .parallelism(jwalk::Parallelism::RayonNewPool(options.threads.max(1)))
         .process_read_dir({
             let mounts = mounts.clone();
@@ -610,12 +605,7 @@ fn scan_io_uring(
 
     let mounts = MountTable::load();
     let root_mount = mounts.mount_for_path(root).cloned();
-    let root_st = statx(
-        CWD,
-        root,
-        statx_flags(options.follow_symlinks),
-        statx_mask(),
-    )?;
+    let root_st = statx(CWD, root, statx_flags(), statx_mask())?;
 
     let mut tree = ScanTree::new(root.to_path_buf());
     let root_id = tree.add_root(
@@ -660,7 +650,7 @@ fn scan_io_uring(
                         name.as_ptr(),
                         (&mut statx_bufs[i] as *mut libc::statx).cast(),
                     )
-                    .flags(statx_flags(options.follow_symlinks).bits() as i32)
+                    .flags(statx_flags().bits() as i32)
                     .mask(statx_mask().bits())
                     .build()
                     .user_data(i as u64);
@@ -786,6 +776,18 @@ mod tests {
                 "allocation réaliste : {}",
                 root_node.allocated_bytes
             );
+        }
+    }
+
+    #[test]
+    fn a_cancelled_scan_is_an_error_not_a_partial_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Arc::new(ScanProgress::default());
+        progress.cancel();
+        for backend in [ScannerBackend::Statx, ScannerBackend::Jwalk] {
+            let mut opts = ScanOptions::new(dir.path().to_path_buf());
+            opts.backend = backend;
+            assert!(scan(&opts, Some(&progress)).is_err());
         }
     }
 

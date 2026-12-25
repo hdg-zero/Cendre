@@ -1,12 +1,8 @@
 //! Modale de nettoyage : simulation, confirmation unique, puis exécution d'une ou plusieurs demandes.
 
 use std::sync::Arc;
-use std::sync::mpsc::{self, TryRecvError};
-use std::time::Duration;
 
-use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2,
-};
+use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Vec2};
 use hdg_disk_core::format_optional_bytes;
 use hdg_disk_helper::{HelperClient, execute_via_pkexec};
 use hdg_disk_index::{IndexPaths, load_pacman_db_smart};
@@ -15,18 +11,15 @@ use hdg_disk_sources::{
     PacmanDb, SafetyLevel, execute_action, simulate_action,
 };
 
-use crate::icons::{Icon, draw_icon};
-use crate::theme::{
-    ACCENT, BG_ELEVATED, DANGER_RED, OK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    WARN_YELLOW,
-};
+use crate::background::Background;
+use crate::icons::Icon;
+use crate::theme::{DANGER_RED, OK_GREEN, SURFACE_RAISED, TEXT_MUTED, TEXT_SECONDARY, WARN_YELLOW};
 use crate::widgets::{
-    copy_button, danger_button, modal_frame, pill_badge, primary_button, secondary_button,
-    subtle_card_frame,
+    Stat, copy_button, danger_button, icon_button, message_block, mono, primary_button,
+    quiet_button, split_row, stats,
 };
 
-const POLL_INTERVAL: Duration = Duration::from_millis(80);
-const FOOTER_HEIGHT: f32 = 30.0;
+const WIDTH: f32 = 560.0;
 
 /// Demande exécutée avec succès.
 pub type Completed = (CleanupRequest, ExecutionResult);
@@ -69,9 +62,9 @@ struct Simulated {
 type JobOutcome = (CleanupRequest, Result<ExecutionResult, String>);
 
 enum Phase {
-    Simulating(mpsc::Receiver<Simulated>),
+    Simulating(Background<Simulated>),
     Ready,
-    Executing(mpsc::Receiver<Vec<JobOutcome>>),
+    Executing(Background<Vec<JobOutcome>>),
 }
 
 pub struct CleanupModal {
@@ -87,6 +80,7 @@ pub struct CleanupModal {
 impl CleanupModal {
     /// Ouvre la modale et lance la simulation de toutes les demandes.
     pub fn new(
+        ctx: &egui::Context,
         mut requests: Vec<CleanupRequest>,
         pacman: Arc<PacmanDb>,
         index_paths: IndexPaths,
@@ -101,6 +95,7 @@ impl CleanupModal {
             jobs: Vec::new(),
             permanent: requests.iter().any(|req| req.permanent),
             phase: Phase::Simulating(spawn_simulation(
+                ctx,
                 requests,
                 Arc::clone(&pacman),
                 index_paths.clone(),
@@ -122,21 +117,18 @@ impl CleanupModal {
             ctx.request_repaint();
             return event;
         }
-        if !matches!(self.phase, Phase::Ready) {
-            ctx.request_repaint_after(POLL_INTERVAL);
-        }
 
         draw_backdrop(ctx);
-        let border = self.permanent.then(|| DANGER_RED.gamma_multiply(0.75));
         egui::Window::new("Nettoyage")
             .id(egui::Id::unique("cleanup_modal"))
             .order(egui::Order::Foreground)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .frame(modal_frame(border))
+            .frame(Frame::window(&ctx.global_style()).inner_margin(Margin::same(22)))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                ui.set_width(WIDTH);
                 if matches!(self.phase, Phase::Simulating(_)) {
                     self.draw_simulating(ui);
                 } else {
@@ -147,32 +139,27 @@ impl CleanupModal {
     }
 
     fn poll(&mut self) -> ModalEvent {
-        match &self.phase {
-            Phase::Simulating(rx) => {
-                match rx.try_recv() {
-                    Ok(done) => {
-                        self.jobs = done.jobs;
-                        self.pacman = done.pacman;
-                        self.phase = Phase::Ready;
-                    }
-                    Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => self.report_interruption("simulation"),
-                }
-                ModalEvent::None
-            }
-            Phase::Ready => ModalEvent::None,
-            Phase::Executing(rx) => match rx.try_recv() {
-                Ok(outcomes) => {
+        match &mut self.phase {
+            Phase::Simulating(simulation) => match simulation.poll() {
+                Some(Ok(done)) => {
+                    self.jobs = done.jobs;
+                    self.pacman = done.pacman;
                     self.phase = Phase::Ready;
-                    ModalEvent::Executed(self.settle(outcomes))
                 }
-                Err(TryRecvError::Empty) => ModalEvent::None,
-                Err(TryRecvError::Disconnected) => {
-                    self.report_interruption("exécution");
-                    ModalEvent::None
+                Some(Err(_)) => self.report_interruption("Simulation"),
+                None => {}
+            },
+            Phase::Ready => {}
+            Phase::Executing(execution) => match execution.poll() {
+                Some(Ok(outcomes)) => {
+                    self.phase = Phase::Ready;
+                    return ModalEvent::Executed(self.settle(outcomes));
                 }
+                Some(Err(_)) => self.report_interruption("Exécution"),
+                None => {}
             },
         }
+        ModalEvent::None
     }
 
     fn report_interruption(&mut self, step: &str) {
@@ -207,30 +194,30 @@ impl CleanupModal {
         completed
     }
 
-    fn restart_simulation(&mut self) {
+    fn restart_simulation(&mut self, ctx: &egui::Context) {
         let mut requests: Vec<_> = self.jobs.drain(..).map(|job| job.request).collect();
         for req in &mut requests {
             req.permanent = self.permanent;
         }
         self.failures.clear();
         self.phase = Phase::Simulating(spawn_simulation(
+            ctx,
             requests,
             Arc::clone(&self.pacman),
             self.index_paths.clone(),
         ));
     }
 
-    fn start_execution(&mut self) {
+    fn start_execution(&mut self, ctx: &egui::Context) {
         let work: Vec<(CleanupRequest, bool)> = self
             .jobs
             .iter()
             .filter_map(|job| Some((job.request.clone(), job.runnable()?.requires_root)))
             .collect();
         let pacman = Arc::clone(&self.pacman);
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let outcomes = work
-                .into_iter()
+        let mut execution = Background::default();
+        execution.start(ctx, move || {
+            work.into_iter()
                 .map(|(req, requires_root)| {
                     let result = if requires_root {
                         execute_as_root(&req)
@@ -240,48 +227,28 @@ impl CleanupModal {
                     };
                     (req, result)
                 })
-                .collect();
-            let _ = tx.send(outcomes);
+                .collect()
         });
         self.failures.clear();
-        self.phase = Phase::Executing(rx);
+        self.phase = Phase::Executing(execution);
     }
 
     fn draw_simulating(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_width(360.0);
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.add_space(4.0);
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("Simulation")
-                        .size(16.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new("Calcul de la commande et du gain estimé...")
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
-            });
+            ui.label(RichText::new("Calcul de la commande et du gain").size(15.0));
         });
         draw_footer(ui, |ui| {
-            if secondary_button(ui, "Annuler").clicked() {
+            if quiet_button(ui, "Annuler").clicked() {
                 self.open = false;
             }
         });
     }
 
     fn draw_confirmation(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_width(540.0);
-        ui.set_max_width(600.0);
-
         self.draw_header(ui);
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(10.0);
-        self.draw_badges(ui);
+        ui.add_space(12.0);
+        self.draw_summary(ui);
         self.draw_commands(ui);
 
         let is_running = matches!(self.phase, Phase::Executing(_));
@@ -294,75 +261,48 @@ impl CleanupModal {
             });
         if can_choose_trash {
             ui.add_space(8.0);
-            let toggle = ui.add_enabled(
-                !is_running,
-                egui::Checkbox::new(
-                    &mut self.permanent,
-                    "Suppression définitive (contourne la corbeille)",
-                ),
-            );
+            let label = "Supprimer définitivement, sans passer par la corbeille";
+            let toggle =
+                ui.add_enabled(!is_running, egui::Checkbox::new(&mut self.permanent, label));
             if toggle.changed() {
-                self.restart_simulation();
+                self.restart_simulation(ui.ctx());
                 return;
             }
         }
 
         if !self.failures.is_empty() {
-            draw_message(ui, &self.failures.join("\n"), DANGER_RED);
+            draw_problem(ui, &self.failures.join("\n"));
         }
         self.draw_buttons(ui, is_running);
     }
 
     fn draw_header(&mut self, ui: &mut egui::Ui) {
-        let simulations = || {
-            self.jobs
-                .iter()
-                .filter_map(|job| job.simulation.as_ref().ok())
-        };
-        let title = match (self.jobs.len(), simulations().next()) {
+        let first = self
+            .jobs
+            .iter()
+            .find_map(|job| job.simulation.as_ref().ok());
+        let title = match (self.jobs.len(), first) {
             (1, Some(sim)) => sim.title.clone(),
             (0 | 1, _) => "Action impossible".to_string(),
-            (count, _) => format!("{count} éléments"),
+            (count, _) => format!("Nettoyer {count} éléments"),
         };
-        let icon = if simulations().any(|sim| sim.requires_root) {
-            Icon::Shield
-        } else {
-            Icon::Trash
-        };
-        let (icon_fill, icon_color) = if self.permanent {
-            (DANGER_RED.gamma_multiply(0.16), DANGER_RED)
-        } else {
-            (BG_ELEVATED, ACCENT)
-        };
-
-        ui.horizontal(|ui| {
-            let (icon_bg, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-            ui.painter()
-                .rect_filled(icon_bg, CornerRadius::same(8), icon_fill);
-            draw_icon(ui.painter(), icon_bg.shrink(6.0), icon, icon_color);
-            ui.add_space(4.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(
-                    RichText::new("Confirmer le nettoyage")
-                        .small()
-                        .color(TEXT_MUTED),
-                );
-                ui.label(RichText::new(title).size(17.5).strong().color(TEXT_PRIMARY));
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled_ui(!matches!(self.phase, Phase::Executing(_)), |ui| {
-                    let (rect, close) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                    draw_icon(ui.painter(), rect.shrink(4.0), Icon::Close, TEXT_SECONDARY);
-                    if close.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        let title = RichText::new(title).size(18.0).strong();
+        let can_close = !matches!(self.phase, Phase::Executing(_));
+        split_row(
+            ui,
+            24.0,
+            |ui| _ = ui.label(title),
+            |ui| {
+                ui.add_enabled_ui(can_close, |ui| {
+                    if icon_button(ui, Icon::Close, "Fermer").clicked() {
                         self.open = false;
                     }
                 });
-            });
-        });
+            },
+        );
     }
 
-    fn draw_badges(&self, ui: &mut egui::Ui) {
+    fn draw_summary(&self, ui: &mut egui::Ui) {
         let runnable: Vec<_> = self.jobs.iter().filter_map(Job::runnable).collect();
         let Some(first) = runnable.first() else {
             return;
@@ -373,27 +313,30 @@ impl CleanupModal {
         } else {
             "Gain estimé"
         };
-        let reversible = runnable.iter().all(|sim| sim.reversible);
-
-        ui.horizontal_wrapped(|ui| {
-            let safety_color = match first.safety {
-                SafetyLevel::Safe => OK_GREEN,
-                SafetyLevel::Confirm => WARN_YELLOW,
-                SafetyLevel::Info => TEXT_SECONDARY,
-            };
-            pill_badge(ui, first.safety.label_fr(), safety_color);
-            pill_badge(
-                ui,
-                &format!("{gain_label} : {}", format_optional_bytes(estimated)),
-                ACCENT,
-            );
-            if reversible {
-                pill_badge(ui, "Réversible (corbeille)", OK_GREEN);
-            } else {
-                pill_badge(ui, "Irréversible", WARN_YELLOW);
-            }
-        });
-        ui.add_space(12.0);
+        let (reversible, reversible_color) = if runnable.iter().all(|sim| sim.reversible) {
+            ("Oui, par la corbeille", OK_GREEN)
+        } else {
+            ("Non", WARN_YELLOW)
+        };
+        let safety_color = match first.safety {
+            SafetyLevel::Safe => OK_GREEN,
+            SafetyLevel::Confirm => WARN_YELLOW,
+            SafetyLevel::Info => TEXT_SECONDARY,
+        };
+        let rights = if runnable.iter().any(|sim| sim.requires_root) {
+            "Administrateur"
+        } else {
+            "Utilisateur"
+        };
+        stats(
+            ui,
+            &[
+                Stat::new(gain_label, format_optional_bytes(estimated)),
+                Stat::new("Sûreté", first.safety.label_fr()).color(safety_color),
+                Stat::new("Réversible", reversible).color(reversible_color),
+                Stat::new("Droits", rights),
+            ],
+        );
     }
 
     /// Commandes exécutées telles quelles, puis demandes refusées avec leur raison.
@@ -421,29 +364,18 @@ impl CleanupModal {
             .show(ui, |ui| {
                 if !commands.is_empty() {
                     let text = commands.join("\n");
-                    ui.label(
-                        RichText::new("Commande exacte")
-                            .small()
-                            .strong()
-                            .color(TEXT_SECONDARY),
-                    );
-                    subtle_card_frame().show(ui, |ui| {
-                        copyable_text(
-                            ui,
-                            RichText::new(&text).monospace().color(TEXT_PRIMARY),
-                            &text,
-                        );
-                    });
+                    ui.label(RichText::new("Commande exécutée").small().color(TEXT_MUTED));
+                    message_block(ui, SURFACE_RAISED, mono(&text), |ui| copy_button(ui, &text));
                 }
                 if let [job] = self.jobs.as_slice()
                     && let Ok(sim) = &job.simulation
                     && !sim.details.trim().is_empty()
                 {
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     ui.label(RichText::new(&sim.details).small().color(TEXT_SECONDARY));
                 }
                 if !refused.is_empty() {
-                    draw_message(ui, &refused.join("\n"), DANGER_RED);
+                    draw_problem(ui, &refused.join("\n"));
                 }
             });
     }
@@ -458,33 +390,30 @@ impl CleanupModal {
                     primary_button(ui, "Exécuter")
                 };
                 if run.clicked() {
-                    self.start_execution();
+                    self.start_execution(ui.ctx());
                 }
             });
             ui.add_enabled_ui(!is_running, |ui| {
-                if secondary_button(ui, "Annuler").clicked() {
+                if quiet_button(ui, "Annuler").clicked() {
                     self.open = false;
                 }
             });
             if is_running {
                 ui.spinner();
-                ui.label(
-                    RichText::new("Exécution en cours...")
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
+                ui.label(RichText::new("Exécution en cours").color(TEXT_SECONDARY));
             }
         });
     }
 }
 
 fn spawn_simulation(
+    ctx: &egui::Context,
     requests: Vec<CleanupRequest>,
     pacman: Arc<PacmanDb>,
     index_paths: IndexPaths,
-) -> mpsc::Receiver<Simulated> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+) -> Background<Simulated> {
+    let mut simulation = Background::default();
+    simulation.start(ctx, move || {
         // Sans base pacman, les fichiers des paquets ne seraient pas reconnus comme protégés.
         let pacman = if pacman.is_empty() {
             Arc::new(load_pacman_db_smart(&index_paths))
@@ -498,9 +427,9 @@ fn spawn_simulation(
                 request,
             })
             .collect();
-        let _ = tx.send(Simulated { jobs, pacman });
+        Simulated { jobs, pacman }
     });
-    rx
+    simulation
 }
 
 /// Exécute par le helper D-Bus, ou par pkexec s'il n'est pas joignable.
@@ -541,40 +470,21 @@ fn draw_backdrop(ctx: &egui::Context) {
         });
 }
 
-/// Pied de modale : séparateur, puis boutons alignés à droite.
+/// Boutons de la modale, alignés à droite.
 fn draw_footer(ui: &mut egui::Ui, add_buttons: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(14.0);
-    ui.separator();
-    ui.add_space(10.0);
+    ui.add_space(18.0);
     ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width(), FOOTER_HEIGHT),
+        Vec2::new(ui.available_width(), 30.0),
         Layout::right_to_left(Align::Center),
         add_buttons,
     );
 }
 
-fn draw_message(ui: &mut egui::Ui, message: &str, color: Color32) {
-    ui.add_space(8.0);
-    Frame::new()
-        .fill(color.gamma_multiply(0.12))
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.45)))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 7))
-        .show(ui, |ui| {
-            copyable_text(ui, RichText::new(message).small().color(color), message);
-        });
-}
-
-fn copyable_text(ui: &mut egui::Ui, label: RichText, text: &str) {
-    ui.set_width(ui.available_width());
-    ui.horizontal(|ui| {
-        let width = (ui.available_width() - 34.0).max(160.0);
-        ui.allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::Min), |ui| {
-            ui.label(label);
-        });
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            copy_button(ui, text);
-        });
+fn draw_problem(ui: &mut egui::Ui, message: &str) {
+    ui.add_space(6.0);
+    let label = RichText::new(message).color(DANGER_RED);
+    message_block(ui, DANGER_RED.gamma_multiply(0.10), label, |ui| {
+        copy_button(ui, message);
     });
 }
 

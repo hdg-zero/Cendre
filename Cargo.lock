@@ -1175,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "hdg-disk-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1196,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "hdg-disk-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "crossbeam-deque",
@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "hdg-disk-gui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -1231,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "hdg-disk-helper"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "hdg-disk-index"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "hdg-disk-core",
@@ -1266,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "hdg-disk-sources"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "hdg-disk-core",
@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "hdg-disk-volumes"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "futures-util",

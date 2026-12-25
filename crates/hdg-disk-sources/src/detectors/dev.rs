@@ -1,13 +1,16 @@
 //! Détecteurs liés au développement (cargo targets, caches cargo/rustup, npm/pip/sccache/blender/godot).
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use hdg_disk_core::Confidence;
+use hdg_disk_core::{Confidence, FileKind};
 
 use super::{DetectorContext, SourceCategory, SourceDetailItem, SourceDetector, SourceFinding};
 use crate::markers::parse_cargo_package_name;
+
+/// Profondeur sondée sous `$HOME`, par exemple `~/Projets/groupe/projet/crate/target`.
+const TARGET_SEARCH_DEPTH: usize = 5;
 
 /// 1. Artefacts `*/target/` de Cargo.
 pub struct CargoTargetsDetector;
@@ -18,32 +21,24 @@ impl SourceDetector for CargoTargetsDetector {
     }
 
     fn detect(&self, ctx: &DetectorContext<'_>) -> Option<SourceFinding> {
-        let mut target_dirs: HashSet<PathBuf> = HashSet::new();
-
-        // Si un arbre scanné est disponible, on trouve tous les `target/` instantanément.
-        for dir in ctx.find_dirs_matching(|p| {
-            p.file_name().and_then(|n| n.to_str()) == Some("target")
-                && (p.join("CACHEDIR.TAG").is_file()
-                    || p.parent()
-                        .is_some_and(|par| par.join("Cargo.toml").is_file()))
-        }) {
-            target_dirs.insert(dir);
-        }
-
-        // Sans arbre scanné, on sonde les répertoires projets courants sous $HOME.
-        if ctx.tree.is_none() {
-            for base in [
-                ctx.home.clone(),
-                ctx.home.join("Projets"),
-                ctx.home.join("Projects"),
-                ctx.home.join("src"),
-                ctx.home.join("dev"),
-                ctx.home.join("01_antigravity"),
-            ] {
-                if base.is_dir() {
-                    scan_for_cargo_targets(&base, 0, 4, &mut target_dirs);
-                }
-            }
+        let mut target_dirs: BTreeSet<PathBuf> = if ctx.tree.is_some() {
+            ctx.find_in_tree(FileKind::Directory, |name| name == b"target")
+                .map(|(tree, id)| tree.node_path(id))
+                .filter(|dir| is_cargo_target(dir))
+                .collect()
+        } else {
+            let mut found = BTreeSet::new();
+            scan_for_cargo_targets(&ctx.home, 0, &mut found);
+            found
+        };
+        // Un `target/` peut en contenir un autre (`cargo package`) : ne le compter qu'une fois.
+        let nested: Vec<PathBuf> = target_dirs
+            .iter()
+            .filter(|dir| dir.ancestors().skip(1).any(|up| target_dirs.contains(up)))
+            .cloned()
+            .collect();
+        for dir in nested {
+            target_dirs.remove(&dir);
         }
 
         let mut items = Vec::new();
@@ -98,27 +93,31 @@ impl SourceDetector for CargoTargetsDetector {
     }
 }
 
-fn scan_for_cargo_targets(dir: &Path, depth: usize, max_depth: usize, out: &mut HashSet<PathBuf>) {
-    if depth > max_depth {
+fn is_cargo_target(dir: &Path) -> bool {
+    dir.join("CACHEDIR.TAG").is_file()
+        || dir
+            .parent()
+            .is_some_and(|project| project.join("Cargo.toml").is_file())
+}
+
+/// Sans arbre scanné, sonde le répertoire personnel sur quelques niveaux, sans suivre les liens.
+fn scan_for_cargo_targets(dir: &Path, depth: usize, out: &mut BTreeSet<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
-    }
-    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if name == ".git" || name == "node_modules" {
-        return;
-    }
-    if name == "target"
-        && (dir.join("CACHEDIR.TAG").is_file()
-            || dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file()))
-    {
-        out.insert(dir.to_path_buf());
-        return;
-    }
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                scan_for_cargo_targets(&p, depth + 1, max_depth, out);
-            }
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == "target" && is_cargo_target(&path) {
+            out.insert(path);
+        } else if depth + 1 < TARGET_SEARCH_DEPTH
+            && name != "node_modules"
+            && !name.as_encoded_bytes().starts_with(b".")
+        {
+            scan_for_cargo_targets(&path, depth + 1, out);
         }
     }
 }
@@ -143,7 +142,7 @@ impl SourceDetector for CargoRustupCacheDetector {
             "cargo / rustup",
             SourceCategory::Dev,
             &candidates,
-            Some("automatique depuis Cargo 1.88 / rustup toolchain uninstall"),
+            Some("Automatique depuis Cargo 1.88 / rustup toolchain uninstall"),
             Some("cargo_gc"),
             ctx,
         )
@@ -244,6 +243,7 @@ mod tests {
     use super::*;
     use crate::PacmanDb;
     use crate::command::SystemCommandRunner;
+    use hdg_disk_core::{ScanOptions, scan};
     use std::io::Write;
 
     #[test]
@@ -258,6 +258,8 @@ mod tests {
             "[package]\nname = \"braise\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
+        fs::create_dir_all(target.join("package/target")).unwrap();
+        fs::write(target.join("package/target/CACHEDIR.TAG"), b"").unwrap();
         let mut f = fs::File::create(target.join("artifact.rlib")).unwrap();
         f.write_all(&vec![1u8; 32 * 1024]).unwrap();
 
@@ -280,7 +282,23 @@ mod tests {
             include_open_deleted: false,
         };
 
+        let tree = scan(&ScanOptions::new(ctx.home.clone()), None).unwrap();
+        let scanned = DetectorContext {
+            home: tree.root_path.clone(),
+            tree: Some(&tree),
+            ..ctx
+        };
+        assert_eq!(
+            CargoTargetsDetector.detect(&scanned).unwrap().items.len(),
+            1
+        );
+        let ctx = DetectorContext {
+            tree: None,
+            ..scanned
+        };
+
         let targets = CargoTargetsDetector.detect(&ctx).unwrap();
+        assert_eq!(targets.items.len(), 1);
         assert_eq!(targets.items[0].label, "braise");
         assert!(targets.allocated_bytes >= 32 * 1024);
 

@@ -166,24 +166,32 @@ const GUARDED_APPS: &[RunningApp] = &[
         processes: &["chromium", "chrome", "google-chrome"],
     },
     RunningApp {
+        label: "Brave",
+        dirs: &["BraveSoftware"],
+        processes: &["brave", "brave-browser"],
+    },
+    RunningApp {
         label: "VS Code/Codium",
         dirs: &["Code", "Code - OSS", "VSCodium", ".vscode", ".vscode-oss"],
         processes: &["code", "code-oss", "codium"],
     },
 ];
 
-/// Avertit si le programme propriétaire de `path` est en cours d'exécution.
+/// Avertit si un programme dont `path` contient les données est en cours d'exécution.
 pub(super) fn active_warning_for_path(path: &Path) -> Option<String> {
-    guarded_app(path)
-        .filter(|app| is_process_running(app.processes))
+    guarded_apps(path)
+        .find(|app| is_process_running(app.processes))
         .map(|app| format!("Attention : {} est actuellement ouvert.", app.label))
 }
 
-/// Compare des composants entiers : `~/code/projet` n'appartient pas à VS Code.
-fn guarded_app(path: &Path) -> Option<&'static RunningApp> {
-    GUARDED_APPS.iter().find(|app| {
-        path.components()
-            .any(|part| app.dirs.iter().any(|dir| part.as_os_str() == *dir))
+/// Programmes dont `path` est, ou contient directement, un répertoire de données.
+///
+/// Des composants entiers sont comparés : `~/code/projet` n'appartient pas à VS Code.
+fn guarded_apps(path: &Path) -> impl Iterator<Item = &'static RunningApp> {
+    GUARDED_APPS.iter().filter(move |app| {
+        app.dirs.iter().any(|dir| {
+            path.components().any(|part| part.as_os_str() == *dir) || path.join(dir).is_dir()
+        })
     })
 }
 
@@ -296,10 +304,14 @@ mod tests {
 
     #[test]
     fn running_apps_are_matched_by_whole_component() {
-        let label = |p: &str| guarded_app(Path::new(p)).map(|app| app.label);
+        let label = |p: &str| guarded_apps(Path::new(p)).next().map(|app| app.label);
         assert_eq!(label("/home/a/.cache/mozilla/firefox"), Some("Firefox"));
         assert_eq!(label("/home/a/.config/Code/Cache"), Some("VS Code/Codium"));
         assert_eq!(label("/home/a/code/target"), None);
         assert_eq!(label("/home/a/chrome-extension"), None);
+
+        let cache = tempfile::tempdir().unwrap();
+        fs::create_dir(cache.path().join("mozilla")).unwrap();
+        assert_eq!(label(&cache.path().to_string_lossy()), Some("Firefox"));
     }
 }

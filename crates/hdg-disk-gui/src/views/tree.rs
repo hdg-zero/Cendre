@@ -1,24 +1,23 @@
-//! Vue 3 : Arborescence virtualisée + marquage style dua + Treemap synchronisé.
+//! Vue Arborescence : contenu d'un dossier, treemap synchronisée et marquage multiple.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use egui::{Align, CornerRadius, CursorIcon, Layout, Margin, RichText, Sense, Vec2};
+use egui::{Align, CursorIcon, Label, Layout, RichText, Sense, Vec2};
 use hdg_disk_core::{FileKind, NodeId, ScanTree, format_bytes};
 
 use crate::icons::{Icon, paint_icon};
 use crate::marks::Marks;
-use crate::theme::{
-    ACCENT, ACCENT_COPPER, ACCENT_SKY, BG_ELEVATED, BG_HOVER, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
-};
+use crate::theme::{ACCENT, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
 use crate::views::treemap::{TreemapAction, draw_treemap};
 use crate::widgets::{
-    card_frame, danger_icon_button, empty_state_card, pill_badge, secondary_button,
-    secondary_icon_button, usage_bar,
+    ColSpec, danger_icon_button, empty_state, icon_button, mono, page_header, quiet_button,
+    table_row, truncated, usage_bar,
 };
 
 pub struct TreeViewState {
-    pub current_dir: NodeId,
+    current_dir: NodeId,
+    /// Contenu trié de `current_dir`, calculé une fois par dossier ouvert.
+    listing: Option<Vec<NodeId>>,
     pub marks: Marks,
 }
 
@@ -26,305 +25,259 @@ impl Default for TreeViewState {
     fn default() -> Self {
         Self {
             current_dir: NodeId::ROOT,
+            listing: None,
             marks: Marks::default(),
         }
     }
 }
 
+impl TreeViewState {
+    fn open(&mut self, dir: NodeId) {
+        self.current_dir = dir;
+        self.listing = None;
+    }
+
+    fn open_parent(&mut self, tree: &ScanTree) {
+        if let Some(node) = tree.get(self.current_dir)
+            && node.parent != NodeId::NONE.0
+        {
+            self.open(NodeId(node.parent));
+        }
+    }
+
+    /// Passe à un nouveau scan en restant, s'il existe encore, dans le dossier ouvert.
+    pub fn replace_tree(&mut self, old: Option<&ScanTree>, new: &ScanTree) {
+        let dir = old
+            .map(|tree| tree.node_path(self.current_dir))
+            .and_then(|path| new.find_path(&path))
+            .filter(|&id| is_dir(new, id));
+        self.open(dir.unwrap_or(NodeId::ROOT));
+        self.marks.sync_with(new);
+    }
+}
+
+const COLUMNS: [ColSpec; 3] = [
+    ColSpec::Flex(120.0),
+    ColSpec::Fixed(60.0),
+    ColSpec::Fixed(84.0),
+];
+const ROW_HEIGHT: f32 = 28.0;
+const PANEL_GAP: f32 = 24.0;
+
+fn is_dir(tree: &ScanTree, id: NodeId) -> bool {
+    tree.get(id)
+        .is_some_and(|node| node.kind == FileKind::Directory)
+}
+
+/// Affiche la vue. Renvoie les chemins à mettre à la corbeille.
 pub fn draw_tree_view(
     ui: &mut egui::Ui,
     tree: Option<&ScanTree>,
     owner_names: &[String],
     state: &mut TreeViewState,
 ) -> Vec<PathBuf> {
-    let mut trash_requests = Vec::new();
-
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(
-            RichText::new("Arborescence et treemap")
-                .size(20.0)
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
-        ui.label(
-            RichText::new("Navigation synchronisée, marquage multiple et mise à la corbeille")
-                .small()
-                .color(TEXT_SECONDARY),
-        );
+    let mut to_trash = Vec::new();
+    page_header(ui, "Arborescence", |ui| {
+        to_trash = draw_selection(ui, &mut state.marks);
     });
-
     let Some(tree) = tree else {
-        empty_state_card(
+        empty_state(
             ui,
             Icon::Tree,
-            "Arborescence vide",
-            "Lancez un scan pour explorer les dossiers et visualiser le treemap interactif.",
+            "Aucun dossier analysé",
+            "Un scan permet d'explorer les dossiers et leur taille.",
         );
-        return trash_requests;
+        return to_trash;
     };
 
-    if tree.get(state.current_dir).is_none() {
-        state.current_dir = NodeId::ROOT;
-    }
+    draw_breadcrumb(ui, tree, state);
+    ui.add_space(8.0);
+    let children = state
+        .listing
+        .take()
+        .unwrap_or_else(|| tree.sorted_children(state.current_dir));
+    let dir = state.current_dir;
 
-    ui.add_space(10.0);
-
-    // Fil d'Ariane cliquable + barre d'actions sur sélection
-    card_frame()
-        .inner_margin(Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                if state.current_dir != NodeId::ROOT {
-                    if secondary_icon_button(ui, Icon::ArrowUp, "Parent").clicked()
-                        && let Some(node) = tree.get(state.current_dir)
-                        && node.parent != NodeId::NONE.0
-                    {
-                        state.current_dir = NodeId(node.parent);
-                    }
-                    ui.add_space(4.0);
-                }
-
-                // Construction de la chaîne fil d'Ariane
-                let crumbs = breadcrumb_chain(tree, state.current_dir);
-                for (idx, (nid, label)) in crumbs.iter().enumerate() {
-                    if idx > 0 {
-                        paint_icon(ui, Icon::ChevronRight, 12.0, TEXT_MUTED);
-                    }
-                    let is_last = idx + 1 == crumbs.len();
-                    let text = RichText::new(label).strong().color(if is_last {
-                        ACCENT
-                    } else {
-                        TEXT_PRIMARY
-                    });
-                    if ui
-                        .add(egui::Button::new(text).frame(false))
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        state.current_dir = *nid;
-                    }
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if state.marks.is_empty() {
-                        return;
-                    }
-                    let marked = state.marks.top_level();
-                    let marked_bytes = marked.iter().map(|(_, size)| size).sum();
-                    let summary = format!(
-                        "{} marqué(s) | {}",
-                        marked.len(),
-                        format_bytes(marked_bytes)
-                    );
-                    if danger_icon_button(ui, Icon::Trash, "Corbeille").clicked() {
-                        trash_requests =
-                            marked.iter().map(|(path, _)| path.to_path_buf()).collect();
-                    }
-                    if secondary_button(ui, "Effacer").clicked() {
-                        state.marks.clear();
-                    }
-                    pill_badge(ui, &summary, ACCENT);
-                });
-            });
+    let height = ui.available_height();
+    let width = (ui.available_width() - PANEL_GAP) / 2.0;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = PANEL_GAP;
+        let layout = Layout::top_down(Align::Min);
+        ui.allocate_ui_with_layout(Vec2::new(width, height), layout, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+            ui.set_width(width);
+            draw_listing(ui, tree, &children, state);
         });
-
-    ui.add_space(10.0);
-    let children = tree.sorted_children(state.current_dir);
-    let parent_alloc = tree
-        .get(state.current_dir)
-        .map(|n| n.allocated_bytes)
-        .unwrap_or(1)
-        .max(1) as f64;
-    let max_child = children
-        .first()
-        .and_then(|&cid| tree.get(cid))
-        .map(|n| n.allocated_bytes)
-        .unwrap_or(1)
-        .max(1) as f32;
-
-    let panel_height = ui.available_height().max(300.0);
-
-    ui.columns(2, |cols| {
-        // Colonne gauche : liste virtualisée
-        card_frame()
-            .inner_margin(Margin::same(10))
-            .show(&mut cols[0], |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height((panel_height - 22.0).max(260.0));
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Contenu ({} entrées)", children.len()))
-                            .small()
-                            .strong()
-                            .color(TEXT_SECONDARY),
-                    );
-                });
-                ui.add_space(6.0);
-
-                let row_height = 30.0;
-                let scroll_h = (panel_height - 54.0).max(220.0);
-                egui::ScrollArea::vertical().max_height(scroll_h).show_rows(
-                    ui,
-                    row_height,
-                    children.len(),
-                    |ui, range| {
-                        for idx in range {
-                            let cid = children[idx];
-                            let Some(node) = tree.get(cid) else {
-                                continue;
-                            };
-                            let path = tree.node_path(cid);
-                            let mut is_marked = state.marks.contains(&path);
-                            let row_w = ui.available_width();
-                            let (row_rect, row_resp) = ui.allocate_exact_size(
-                                Vec2::new(row_w, row_height - 2.0),
-                                Sense::hover(),
-                            );
-
-                            if is_marked {
-                                ui.painter().rect_filled(
-                                    row_rect,
-                                    CornerRadius::same(6),
-                                    ACCENT.gamma_multiply(0.14),
-                                );
-                            } else if row_resp.hovered() {
-                                ui.painter()
-                                    .rect_filled(row_rect, CornerRadius::same(6), BG_HOVER);
-                            } else if idx % 2 == 1 {
-                                ui.painter().rect_filled(
-                                    row_rect,
-                                    CornerRadius::same(6),
-                                    BG_ELEVATED.gamma_multiply(0.4),
-                                );
-                            }
-
-                            let inner = row_rect.shrink2(Vec2::new(6.0, 2.0));
-                            let mut row_ui = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(inner)
-                                    .layout(Layout::left_to_right(Align::Center)),
-                            );
-
-                            if row_ui.checkbox(&mut is_marked, "").changed() {
-                                if is_marked {
-                                    state.marks.insert(path, node.allocated_bytes);
-                                } else {
-                                    state.marks.remove(&path);
-                                }
-                            }
-
-                            let (icon, icon_col) = match node.kind {
-                                FileKind::Directory => (Icon::Folder, ACCENT_COPPER),
-                                FileKind::Symlink => (Icon::Symlink, ACCENT_SKY),
-                                _ => (Icon::File, TEXT_MUTED),
-                            };
-                            paint_icon(&mut row_ui, icon, 15.0, icon_col);
-
-                            let name = tree.node_name(cid);
-                            let pct = node.allocated_bytes as f64 / parent_alloc * 100.0;
-                            let rel = node.allocated_bytes as f32 / max_child;
-
-                            let name_w = (inner.width() - 220.0).max(80.0);
-                            row_ui.allocate_ui_with_layout(
-                                Vec2::new(name_w, inner.height()),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    let label = if node.kind == FileKind::Directory {
-                                        RichText::new(name).strong().color(TEXT_PRIMARY)
-                                    } else {
-                                        RichText::new(name).color(TEXT_SECONDARY)
-                                    };
-                                    let btn = ui
-                                        .add(egui::Button::new(label).frame(false))
-                                        .on_hover_cursor(if node.kind == FileKind::Directory {
-                                            CursorIcon::PointingHand
-                                        } else {
-                                            CursorIcon::Default
-                                        });
-                                    if btn.clicked() && node.kind == FileKind::Directory {
-                                        state.current_dir = cid;
-                                    }
-                                },
-                            );
-
-                            row_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{:>9} ({:>4.1}%)",
-                                        format_bytes(node.allocated_bytes),
-                                        pct
-                                    ))
-                                    .monospace()
-                                    .small()
-                                    .color(TEXT_PRIMARY),
-                                );
-                                usage_bar(ui, rel, 52.0, 5.0, icon_col);
-                            });
-                        }
-                    },
-                );
-            });
-
-        // Colonne droite : treemap synchronisé
-        card_frame()
-            .inner_margin(Margin::same(10))
-            .show(&mut cols[1], |ui| {
-                ui.set_min_height((panel_height - 22.0).max(260.0));
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Treemap")
-                            .small()
-                            .strong()
-                            .color(TEXT_SECONDARY),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Clic : ouvrir | Clic droit : parent")
-                                .small()
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                });
-                ui.add_space(6.0);
-                match draw_treemap(ui, tree, state.current_dir, owner_names) {
-                    TreemapAction::EnterDir(dir_id) => state.current_dir = dir_id,
-                    TreemapAction::GoUp => {
-                        if let Some(node) = tree.get(state.current_dir)
-                            && node.parent != NodeId::NONE.0
-                        {
-                            state.current_dir = NodeId(node.parent);
-                        }
-                    }
-                    TreemapAction::None => {}
-                }
-            });
+        ui.allocate_ui_with_layout(Vec2::new(width, height), layout, |ui| {
+            match draw_treemap(ui, tree, dir, &children, owner_names) {
+                TreemapAction::EnterDir(id) => state.open(id),
+                TreemapAction::GoUp => state.open_parent(tree),
+                TreemapAction::None => {}
+            }
+        });
     });
-
-    trash_requests
+    if state.current_dir == dir {
+        state.listing = Some(children);
+    }
+    to_trash
 }
 
-fn breadcrumb_chain(tree: &ScanTree, current: NodeId) -> Vec<(NodeId, String)> {
-    let mut chain = Vec::new();
-    let mut cursor = current;
-    let mut guard = 0;
-    while guard < 64 {
-        guard += 1;
-        let Some(node) = tree.get(cursor) else {
-            break;
-        };
-        let label = if cursor == NodeId::ROOT {
-            tree.root_path.to_string_lossy().into_owned()
-        } else {
-            tree.node_name(cursor)
-        };
-        chain.push((cursor, label));
-        if cursor == NodeId::ROOT || node.parent == NodeId::NONE.0 {
-            break;
+/// Éléments marqués et leurs commandes. Renvoie les chemins à mettre à la corbeille.
+fn draw_selection(ui: &mut egui::Ui, marks: &mut Marks) -> Vec<PathBuf> {
+    if marks.is_empty() {
+        return Vec::new();
+    }
+    let marked = marks.top_level();
+    let bytes = marked.iter().map(|(_, size)| size).sum();
+    let summary = format!("{} marqué(s), {}", marked.len(), format_bytes(bytes));
+    let mut to_trash = Vec::new();
+    if danger_icon_button(ui, Icon::Trash, "Corbeille").clicked() {
+        to_trash = marked.iter().map(|(path, _)| path.to_path_buf()).collect();
+    }
+    let clear = quiet_button(ui, "Effacer").clicked();
+    ui.label(RichText::new(summary).color(TEXT_SECONDARY));
+    if clear {
+        marks.clear();
+    }
+    to_trash
+}
+
+fn draw_breadcrumb(ui: &mut egui::Ui, tree: &ScanTree, state: &mut TreeViewState) {
+    let crumbs = breadcrumb(tree, state.current_dir);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_enabled_ui(state.current_dir != NodeId::ROOT, |ui| {
+            if icon_button(ui, Icon::ArrowUp, "Dossier parent").clicked() {
+                state.open_parent(tree);
+            }
+        });
+        let last = crumbs.len().saturating_sub(1);
+        for (index, (id, name)) in crumbs.into_iter().enumerate() {
+            if index > 0 {
+                paint_icon(ui, Icon::ChevronRight, 10.0, TEXT_MUTED);
+            }
+            let color = if index == last {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            };
+            let label = Label::new(RichText::new(name).color(color))
+                .selectable(false)
+                .sense(Sense::click());
+            let clicked = ui
+                .add(label)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked();
+            if clicked && index != last {
+                state.open(id);
+            }
         }
+    });
+}
+
+fn draw_listing(
+    ui: &mut egui::Ui,
+    tree: &ScanTree,
+    children: &[NodeId],
+    state: &mut TreeViewState,
+) {
+    let size_of = |id: NodeId| tree.get(id).map_or(0, |node| node.allocated_bytes);
+    let largest = children.first().map_or(1, |&id| size_of(id)).max(1) as f32;
+    let dir_path = tree.node_path(state.current_dir);
+    let mut opened = None;
+
+    egui::ScrollArea::vertical()
+        .id_salt("listing")
+        .auto_shrink([false, false])
+        .show_rows(ui, ROW_HEIGHT, children.len(), |ui, range| {
+            for &id in &children[range] {
+                let is_dir = is_dir(tree, id);
+                let path = dir_path.join(tree.node_name_os(id));
+                let marked = state.marks.contains(&path);
+                let sense = if is_dir {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                };
+                let (row, response) = table_row(ui, ROW_HEIGHT, &COLUMNS, marked, sense);
+                row.cell(ui, 0, Align::Min, |ui| {
+                    draw_mark(ui, &path, size_of(id), marked, &mut state.marks);
+                    let (icon, color) = match tree.get(id).map(|node| node.kind) {
+                        Some(FileKind::Directory) => (Icon::Folder, TEXT_SECONDARY),
+                        Some(FileKind::Symlink) => (Icon::Symlink, TEXT_MUTED),
+                        _ => (Icon::File, TEXT_MUTED),
+                    };
+                    paint_icon(ui, icon, 14.0, color);
+                    let color = if is_dir { TEXT_PRIMARY } else { TEXT_SECONDARY };
+                    truncated(ui, RichText::new(tree.node_name(id)).color(color));
+                });
+                row.cell(ui, 1, Align::Min, |ui| {
+                    usage_bar(ui, size_of(id) as f32 / largest, 60.0, ACCENT);
+                });
+                row.cell(ui, 2, Align::Max, |ui| {
+                    ui.label(mono(format_bytes(size_of(id))));
+                });
+                if response.clicked() {
+                    opened = Some(id);
+                }
+            }
+        });
+    if let Some(id) = opened {
+        state.open(id);
+    }
+}
+
+fn draw_mark(ui: &mut egui::Ui, path: &Path, size: u64, marked: bool, marks: &mut Marks) {
+    let mut checked = marked;
+    if ui.checkbox(&mut checked, "").changed() {
+        if checked {
+            marks.insert(path.to_path_buf(), size);
+        } else {
+            marks.remove(path);
+        }
+    }
+}
+
+/// Dossiers de la racine du scan jusqu'à `dir`.
+fn breadcrumb(tree: &ScanTree, dir: NodeId) -> Vec<(NodeId, String)> {
+    let mut chain = Vec::new();
+    let mut cursor = dir;
+    while cursor != NodeId::ROOT
+        && let Some(node) = tree.get(cursor)
+    {
+        chain.push((cursor, tree.node_name(cursor)));
         cursor = NodeId(node.parent);
     }
+    chain.push((NodeId::ROOT, tree.root_path.to_string_lossy().into_owned()));
     chain.reverse();
     chain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(dirs: &[&str]) -> ScanTree {
+        let mut tree = ScanTree::new("/r".into());
+        let root = tree.add_root(0, 0, 0);
+        for dir in dirs {
+            tree.add_child(root, dir.as_bytes(), FileKind::Directory, 1, 1, 0);
+        }
+        tree
+    }
+
+    #[test]
+    fn a_new_scan_keeps_the_open_directory() {
+        let old = tree(&["a", "b"]);
+        let mut state = TreeViewState::default();
+        state.open(old.find_path(Path::new("/r/a")).unwrap());
+
+        let new = tree(&["c", "b", "a"]);
+        state.replace_tree(Some(&old), &new);
+        assert_eq!(new.node_path(state.current_dir), Path::new("/r/a"));
+        assert_eq!(breadcrumb(&new, state.current_dir).len(), 2);
+
+        state.replace_tree(Some(&new), &tree(&["b"]));
+        assert_eq!(state.current_dir, NodeId::ROOT);
+    }
 }

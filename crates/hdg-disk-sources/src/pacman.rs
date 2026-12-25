@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +21,6 @@ pub struct PackageInfo {
     /// Dépendances optionnelles brutes, au format `nom: description`.
     pub optdepends: Vec<String>,
     pub provides: Vec<String>,
-    pub files: Vec<String>,
 }
 
 /// Index en mémoire de la base locale pacman.
@@ -55,21 +54,15 @@ impl PacmanDb {
             let Ok(desc_str) = fs::read_to_string(&desc_path) else {
                 continue;
             };
-            let Some(mut info) = parse_desc(&desc_str) else {
+            let Some(info) = parse_desc(&desc_str) else {
                 continue;
             };
-            if let Ok(files_str) = fs::read_to_string(pkg_dir.join("files")) {
-                info.files = parse_files(&files_str);
-            }
 
             let idx = db.packages.len();
             db.name_to_idx.insert(info.name.clone(), idx);
-            for f in &info.files {
-                // On indexe les fichiers (pas les répertoires finissant par `/`) pour éviter
-                // qu'un paquet comme `filesystem` ne s'approprie tout `/usr` ou `/var`.
-                if !f.ends_with('/') {
-                    db.path_to_pkg.insert(f.clone(), idx);
-                }
+            if let Ok(files) = fs::read_to_string(pkg_dir.join("files")) {
+                db.path_to_pkg
+                    .extend(parse_files(&files).map(|path| (path.to_string(), idx)));
             }
             db.packages.push(info);
         }
@@ -184,37 +177,19 @@ fn parse_desc(content: &str) -> Option<PackageInfo> {
         depends,
         optdepends,
         provides,
-        files: Vec::new(),
     })
 }
 
-fn parse_files(content: &str) -> Vec<String> {
-    let mut files = Vec::new();
-    let mut in_files = false;
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            in_files = false;
-            continue;
-        }
-        if line == "%FILES%" {
-            in_files = true;
-            continue;
-        }
-        if line.starts_with('%') && line.ends_with('%') {
-            in_files = false;
-            continue;
-        }
-        if in_files {
-            files.push(line.trim_start_matches('/').to_string());
-        }
-    }
-    files
-}
-
-/// Retourne le chemin racine de la base pacman (utile pour les tests/diagnostics).
-pub fn default_pacman_dir() -> PathBuf {
-    PathBuf::from(DEFAULT_PACMAN_LOCAL_DIR)
+/// Fichiers de la section `%FILES%`.
+///
+/// Les répertoires, terminés par `/`, sont écartés : `filesystem` s'approprierait tout `/usr`.
+fn parse_files(content: &str) -> impl Iterator<Item = &str> {
+    content
+        .lines()
+        .skip_while(|line| *line != "%FILES%")
+        .skip(1)
+        .take_while(|line| !line.is_empty() && !line.starts_with('%'))
+        .filter(|line| !line.ends_with('/'))
 }
 
 #[cfg(test)]

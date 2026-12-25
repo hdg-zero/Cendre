@@ -1,12 +1,9 @@
 //! Détecteurs applicatifs : navigateurs, Flatpak, Docker, Podman, VM qcow2, corbeille.
 
 use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
 
-use hdg_disk_core::{Confidence, NodeId, parse_size};
+use hdg_disk_core::{Confidence, FileKind, parse_size};
 
 use super::dev::collect_paths_finding;
 use super::{DetectorContext, SourceCategory, SourceDetailItem, SourceDetector, SourceFinding};
@@ -132,7 +129,7 @@ impl SourceDetector for FlatpakDetector {
     }
 }
 
-/// 10. Docker (`/var/lib/docker`, socket `/run/docker.sock` ou `docker system df`).
+/// 10. Docker (`docker system df`, sinon `/var/lib/docker`).
 pub struct DockerDetector;
 
 impl SourceDetector for DockerDetector {
@@ -145,29 +142,18 @@ impl SourceDetector for DockerDetector {
         let mut items = Vec::new();
         let mut total_bytes = 0u64;
 
-        // 1. Essayer l'API Unix socket Docker directement si accessible.
-        if let Some(df_json) = query_docker_socket(&ctx.sys_path("/run/docker.sock"))
-            && let Some((sum, parsed_items)) = parse_docker_socket_df(&df_json)
-        {
-            total_bytes = sum;
-            items = parsed_items;
-        }
-
         let mut query_issue = None;
-        // 2. Repli via `docker system df --format '{{json .}}'`
-        if items.is_empty() {
-            match ctx.query("docker", &["system", "df", "--format", "{{json .}}"]) {
-                Ok(out) => {
-                    if let Some((sum, parsed_items)) = parse_container_df_lines(&out.stdout) {
-                        total_bytes = sum;
-                        items = parsed_items;
-                    }
+        match ctx.query("docker", &["system", "df", "--format", "{{json .}}"]) {
+            Ok(out) => {
+                if let Some((sum, parsed_items)) = parse_container_df_lines(&out.stdout) {
+                    total_bytes = sum;
+                    items = parsed_items;
                 }
-                Err(issue) => query_issue = issue,
             }
+            Err(issue) => query_issue = issue,
         }
 
-        // 3. Repli lecture disque.
+        // Démon arrêté ou inaccessible : lire le disque.
         let mut denied = false;
         if items.is_empty() && docker_dir.exists() {
             let (alloc, app, d) = ctx.measure_path(&docker_dir);
@@ -210,80 +196,6 @@ impl SourceDetector for DockerDetector {
                 query_issue
             },
         })
-    }
-}
-
-fn query_docker_socket(sock_path: &PathBuf) -> Option<String> {
-    if !sock_path.exists() {
-        return None;
-    }
-    let mut stream = UnixStream::connect(sock_path).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_millis(800)))
-        .ok()?;
-    stream
-        .set_write_timeout(Some(Duration::from_millis(800)))
-        .ok()?;
-    stream
-        .write_all(b"GET /system/df HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .ok()?;
-    let mut buf = String::new();
-    stream.read_to_string(&mut buf).ok()?;
-    let (_, body) = buf.split_once("\r\n\r\n")?;
-    Some(body.to_string())
-}
-
-fn parse_docker_socket_df(body: &str) -> Option<(u64, Vec<SourceDetailItem>)> {
-    let val: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
-    let mut total = 0u64;
-    let mut items = Vec::new();
-    if let Some(images) = val.get("Images").and_then(|v| v.as_array()) {
-        let sum: u64 = images
-            .iter()
-            .filter_map(|i| i.get("Size").and_then(|s| s.as_u64()))
-            .sum();
-        total = total.saturating_add(sum);
-        items.push(SourceDetailItem {
-            label: format!("Images ({})", images.len()),
-            path: None,
-            allocated_bytes: sum,
-            apparent_bytes: sum,
-        });
-    }
-    if let Some(volumes) = val.get("Volumes").and_then(|v| v.as_array()) {
-        let sum: u64 = volumes
-            .iter()
-            .filter_map(|v| {
-                v.get("UsageData")
-                    .and_then(|u| u.get("Size"))
-                    .and_then(|s| s.as_u64())
-            })
-            .sum();
-        total = total.saturating_add(sum);
-        items.push(SourceDetailItem {
-            label: format!("Volumes ({})", volumes.len()),
-            path: None,
-            allocated_bytes: sum,
-            apparent_bytes: sum,
-        });
-    }
-    if let Some(cache) = val.get("BuildCache").and_then(|v| v.as_array()) {
-        let sum: u64 = cache
-            .iter()
-            .filter_map(|c| c.get("Size").and_then(|s| s.as_u64()))
-            .sum();
-        total = total.saturating_add(sum);
-        items.push(SourceDetailItem {
-            label: format!("Build cache ({})", cache.len()),
-            path: None,
-            allocated_bytes: sum,
-            apparent_bytes: sum,
-        });
-    }
-    if items.is_empty() {
-        None
-    } else {
-        Some((total, items))
     }
 }
 
@@ -397,45 +309,45 @@ impl SourceDetector for VirtualMachinesDetector {
         let mut total_app = 0u64;
 
         for dir in &dirs {
-            if !dir.exists() {
-                continue;
+            // Chaque image si le dossier est lisible, sinon le dossier entier.
+            let mut targets = qcow2_images(dir);
+            if targets.is_empty() {
+                targets.push(dir.clone());
             }
-            let (alloc, app, _) = ctx.measure_path(dir);
-            if alloc > 0 || app > 0 {
+            for path in targets.into_iter().filter(|path| path.exists()) {
+                let (alloc, app, _) = ctx.measure_path(&path);
+                if alloc == 0 && app == 0 {
+                    continue;
+                }
                 total_alloc = total_alloc.saturating_add(alloc);
                 total_app = total_app.saturating_add(app);
-                paths.push(dir.clone());
+                paths.push(path.clone());
                 items.push(SourceDetailItem {
-                    label: dir.to_string_lossy().into_owned(),
-                    path: Some(dir.clone()),
+                    label: path.to_string_lossy().into_owned(),
+                    path: Some(path),
                     allocated_bytes: alloc,
                     apparent_bytes: app,
                 });
             }
         }
 
-        // Repérer aussi les fichiers `*.qcow2` hors des dossiers libvirt via l'arbre scanné.
-        if let Some(tree) = ctx.tree {
-            for idx in 0..tree.nodes.len() {
-                let id = NodeId(idx as u32);
-                let node = tree.nodes[idx];
-                if node.kind == hdg_disk_core::FileKind::File
-                    && tree.node_name(id).ends_with(".qcow2")
-                {
-                    let p = tree.node_path(id);
-                    if !dirs.iter().any(|d| p.starts_with(d)) {
-                        total_alloc = total_alloc.saturating_add(node.allocated_bytes);
-                        total_app = total_app.saturating_add(node.apparent_bytes);
-                        paths.push(p.clone());
-                        items.push(SourceDetailItem {
-                            label: tree.node_name(id),
-                            path: Some(p),
-                            allocated_bytes: node.allocated_bytes,
-                            apparent_bytes: node.apparent_bytes,
-                        });
-                    }
-                }
-            }
+        for (tree, id) in ctx.find_in_tree(FileKind::File, |name| name.ends_with(b".qcow2")) {
+            let path = tree.node_path(id);
+            let Some(node) = tree
+                .get(id)
+                .filter(|_| !dirs.iter().any(|d| path.starts_with(d)))
+            else {
+                continue;
+            };
+            total_alloc = total_alloc.saturating_add(node.allocated_bytes);
+            total_app = total_app.saturating_add(node.apparent_bytes);
+            paths.push(path.clone());
+            items.push(SourceDetailItem {
+                label: tree.node_name(id),
+                path: Some(path),
+                allocated_bytes: node.allocated_bytes,
+                apparent_bytes: node.apparent_bytes,
+            });
         }
 
         if items.is_empty() {
@@ -460,6 +372,14 @@ impl SourceDetector for VirtualMachinesDetector {
             ),
         })
     }
+}
+
+fn qcow2_images(dir: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "qcow2"))
+        .collect()
 }
 
 /// 14. Corbeille XDG (`~/.local/share/Trash`).

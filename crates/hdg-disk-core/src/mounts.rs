@@ -1,6 +1,7 @@
 //! Lecture de `/proc/self/mountinfo` et règles d'exclusion des pseudo-FS et autres montages.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Entrée de montage extraite de `/proc/self/mountinfo`.
@@ -18,7 +19,8 @@ pub struct MountEntry {
 #[derive(Debug, Clone, Default)]
 pub struct MountTable {
     pub entries: Vec<MountEntry>,
-    mount_points: HashSet<PathBuf>,
+    /// Montage visible à chaque point : le dernier, qui recouvre les précédents.
+    by_mount_point: HashMap<PathBuf, usize>,
 }
 
 const PSEUDO_FS_TYPES: &[&str] = &[
@@ -48,7 +50,8 @@ const PSEUDO_FS_TYPES: &[&str] = &[
 ];
 
 const EXCLUDED_SYSTEM_DIRS: &[&str] = &["/proc", "/sys", "/dev", "/run"];
-const SNAPSHOT_MOUNT_DIRS: &[&str] = &["/.snapshots", "/timeshift-btrfs"];
+/// Dossiers d'instantanés de snapper et timeshift, mesurés à part par les qgroups.
+const SNAPSHOT_DIR_NAMES: &[&str] = &[".snapshots", "timeshift-btrfs"];
 
 impl MountTable {
     /// Charge `/proc/self/mountinfo`. En cas d'échec, retourne une table vide.
@@ -61,10 +64,14 @@ impl MountTable {
 
     pub fn from_mountinfo(content: &str) -> Self {
         let entries = parse_mountinfo(content);
-        let mount_points = entries.iter().map(|e| e.mount_point.clone()).collect();
+        let by_mount_point = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.mount_point.clone(), index))
+            .collect();
         Self {
             entries,
-            mount_points,
+            by_mount_point,
         }
     }
 
@@ -77,7 +84,7 @@ impl MountTable {
     }
 
     /// Indique si `fs_type` est un pseudo-système de fichiers à ignorer.
-    pub fn is_pseudo_fs(fs_type: &str) -> bool {
+    fn is_pseudo_fs(fs_type: &str) -> bool {
         PSEUDO_FS_TYPES.contains(&fs_type)
     }
 
@@ -95,68 +102,48 @@ impl MountTable {
             }
         }
 
-        if let Some(entry) = self.entries.iter().find(|e| e.mount_point == path) {
-            if Self::is_pseudo_fs(&entry.fs_type) {
-                return true;
-            }
-
-            if one_file_system
-                && let Some(root) = root_mount
-                && path != root.mount_point
-            {
-                // Ignorer toujours les montages de snapshots (mesurés via qgroups).
-                if is_snapshot_mount(path, &entry.root) {
-                    return true;
-                }
-
-                // Sur btrfs, des sous-volumes différents du même système de fichiers
-                // (ex: /@ sur / et /@home sur /home) partagent la même source.
-                // On les parcourt, sauf s'il s'agit d'un bind mount redondant.
-                if root.fs_type == "btrfs"
-                    && entry.fs_type == "btrfs"
-                    && entry.source == root.source
-                {
-                    return is_redundant_bind_mount(root, entry);
-                }
-
-                return true;
-            }
+        let mount = self
+            .by_mount_point
+            .get(path)
+            .map(|&index| &self.entries[index]);
+        if mount.is_some_and(|entry| Self::is_pseudo_fs(&entry.fs_type)) {
+            return true;
         }
 
-        if !one_file_system {
-            return false;
-        }
-
-        let Some(root) = root_mount else {
+        let Some(root) = root_mount.filter(|_| one_file_system) else {
             return false;
         };
-
-        if path != root.mount_point && self.mount_points.contains(path) {
-            return true;
+        if path == root.mount_point {
+            return false;
+        }
+        if root.fs_type != "btrfs" {
+            let other_device =
+                dir_dev.is_some_and(|device| device != (root.dev_major, root.dev_minor));
+            return mount.is_some() || other_device;
         }
 
-        // Sur btrfs, chaque sous-volume non monté séparément a son propre `st_dev` :
-        // on s'appuie donc sur `mountinfo` plutôt que sur `st_dev`.
-        if root.fs_type != "btrfs"
-            && let Some((maj, min)) = dir_dev
-            && (maj, min) != (root.dev_major, root.dev_minor)
-        {
+        // Sur btrfs, chaque sous-volume a son propre `st_dev`, et ceux du même système de fichiers
+        // (/@ sur /, /@home sur /home) partagent leur source : `mountinfo` seul fait foi.
+        // Les instantanés répètent les mêmes données et les montages liés les comptent deux fois.
+        if path.file_name().is_some_and(is_snapshot_dir_name) {
             return true;
         }
-
-        false
+        mount.is_some_and(|entry| {
+            entry.fs_type != "btrfs"
+                || entry.source != root.source
+                || is_snapshot_subvolume(&entry.root)
+                || is_redundant_bind_mount(root, entry)
+        })
     }
 }
 
-fn is_snapshot_mount(mount_point: &Path, subvol_root: &str) -> bool {
-    if SNAPSHOT_MOUNT_DIRS
-        .iter()
-        .any(|p| mount_point == Path::new(p))
-    {
-        return true;
-    }
-    let lower_root = subvol_root.to_lowercase();
-    lower_root.contains(".snapshots") || lower_root.contains("timeshift")
+fn is_snapshot_dir_name(name: &OsStr) -> bool {
+    SNAPSHOT_DIR_NAMES.iter().any(|dir| name == *dir)
+}
+
+fn is_snapshot_subvolume(subvolume: &str) -> bool {
+    let lower = subvolume.to_lowercase();
+    lower.contains(".snapshots") || lower.contains("timeshift")
 }
 
 fn is_redundant_bind_mount(root: &MountEntry, candidate: &MountEntry) -> bool {
@@ -241,7 +228,29 @@ mod tests {
         assert!(table.should_skip_dir(Path::new("/.snapshots"), Some(root_mount), true, None));
         assert!(table.should_skip_dir(Path::new("/mnt/bind_root"), Some(root_mount), true, None));
 
+        // Snapper crée souvent `.snapshots` comme sous-volume imbriqué, donc sans montage propre.
+        let nested = Path::new("/home/.snapshots");
+        assert!(table.should_skip_dir(nested, Some(root_mount), true, Some((0, 50))));
+
         // @home sur la même source btrfs doit être parcouru lors d'un scan de /
         assert!(!table.should_skip_dir(Path::new("/home"), Some(root_mount), true, Some((0, 34)),));
+    }
+
+    #[test]
+    fn the_last_mount_hides_the_automount_below_it() {
+        let table = MountTable::from_mountinfo(
+            "\
+29 1 8:2 / / rw - ext4 /dev/sda2 rw
+40 29 0:50 / /home rw - autofs systemd-1 rw
+41 40 8:3 / /home rw - ext4 /dev/sda3 rw
+42 29 0:51 / /mnt/nas rw - autofs systemd-1 rw
+",
+        );
+        let root = table.mount_for_path(Path::new("/"));
+        assert!(!table.should_skip_dir(Path::new("/home"), root, false, Some((8, 3))));
+        assert!(table.should_skip_dir(Path::new("/home"), root, true, Some((8, 3))));
+        assert!(table.should_skip_dir(Path::new("/mnt/nas"), root, false, None));
+        let home = table.mount_for_path(Path::new("/home/user")).unwrap();
+        assert_eq!(home.source, "/dev/sda3");
     }
 }

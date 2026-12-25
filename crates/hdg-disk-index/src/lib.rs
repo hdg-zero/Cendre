@@ -8,7 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use hdg_disk_sources::{PacmanDb, pacman::DEFAULT_PACMAN_LOCAL_DIR};
+use anyhow::Result;
+use hdg_disk_core::{ScanTree, xdg_dir};
+use hdg_disk_sources::{AttributionReport, PacmanDb, pacman::DEFAULT_PACMAN_LOCAL_DIR};
 
 pub use history::{
     GrowthSummary, HistoryStore, OwnerDiff, OwnerSeries, ScanRecord, TimeSeriesPoint,
@@ -21,6 +23,9 @@ pub use snapshot::{
 
 /// Répertoire d'état système partagé (écrit par root/hook/helper, lisible par tous).
 pub const SYSTEM_STATE_DIR: &str = "/var/lib/hdg-disk";
+
+/// Profondeur des dossiers comparés d'un scan à l'autre.
+const HISTORY_DEPTH: usize = 4;
 
 /// Emplacements standards des fichiers d'index hdg-disk.
 #[derive(Debug, Clone)]
@@ -35,11 +40,7 @@ pub struct IndexPaths {
 
 impl IndexPaths {
     pub fn default_user() -> Self {
-        let data_home = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        Self::from_base(data_home.join("hdg-disk"))
+        Self::from_base(xdg_dir("XDG_DATA_HOME", ".local/share").join("hdg-disk"))
     }
 
     pub fn from_base(base_dir: PathBuf) -> Self {
@@ -64,6 +65,14 @@ impl IndexPaths {
     pub fn attribution_path_for(&self, root: &Path) -> PathBuf {
         let hash = fnv1a_64(root.to_string_lossy().as_bytes());
         self.snapshots_dir.join(format!("{hash:016x}.attr.zst"))
+    }
+
+    /// Enregistre un scan attribué : instantané, cache d'attribution et historique.
+    pub fn save_scan(&self, tree: &ScanTree, report: &AttributionReport) -> Result<()> {
+        save_snapshot(tree, &self.snapshot_path_for(&tree.root_path))?;
+        save_attribution_cache(report, &self.attribution_path_for(&tree.root_path))?;
+        HistoryStore::open(&self.history_db_path)?.record_scan(tree, report, HISTORY_DEPTH)?;
+        Ok(())
     }
 }
 
