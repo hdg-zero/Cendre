@@ -1,4 +1,6 @@
-//! Utilitaires de formatage lisible (tailles, débits, barres).
+//! Utilitaires de formatage lisible (tailles, débits, barres, noms).
+
+use std::borrow::Cow;
 
 /// Formate un nombre d'octets en unités binaires (o, Kio, Mio, Gio, Tio).
 pub fn format_bytes(bytes: u64) -> String {
@@ -71,6 +73,18 @@ pub fn format_bar(ratio: f64, width: usize) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
+/// Texte sans caractère de contrôle, sauf les sauts de ligne, donc sûr à écrire dans un terminal.
+///
+/// Un nom de fichier peut contenir des séquences d'échappement.
+pub fn printable(text: &str) -> Cow<'_, str> {
+    let is_unsafe = |c: char| c.is_control() && c != '\n';
+    if text.contains(is_unsafe) {
+        Cow::Owned(text.replace(is_unsafe, "\u{fffd}"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +108,11 @@ mod tests {
         assert_eq!(parse_size("0B"), Some(0));
         assert_eq!(parse_size("8 parsecs"), None);
         assert_eq!(parse_size(""), None);
+    }
+
+    #[test]
+    fn control_characters_never_reach_the_terminal() {
+        assert_eq!(printable("a\u{1b}[2J\nb"), "a\u{fffd}[2J\nb");
+        assert_eq!(printable("été.txt"), "été.txt");
     }
 }

@@ -1,27 +1,28 @@
 //! Thème « Verre noir », repris de hdg-hyprland dans sa variante opaque (Noir mat).
 //!
-//! Règles : le fond reste noir pur, la hiérarchie vient des bords et non d'aplats gris,
-//! et `ACCENT` ne marque qu'un état.
+//! Règles : fond noir pur, aucun contour. La hiérarchie vient des espaces, de la taille du texte et,
+//! pour les objets répétés seulement, d'une surface à peine plus claire. `ACCENT` marque un état.
 
 use egui::{Color32, CornerRadius, FontId, Stroke, Style, TextStyle, Visuals};
-use hdg_disk_core::Confidence;
 use hdg_disk_sources::SourceCategory;
 
 pub const BG_CANVAS: Color32 = Color32::from_rgb(0, 0, 0);
-pub const BG_SIDEBAR: Color32 = Color32::from_rgb(0, 0, 0);
-pub const BG_CARD: Color32 = Color32::from_rgb(8, 10, 12);
-pub const BG_MODAL: Color32 = Color32::from_rgb(8, 10, 12);
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(12, 16, 19);
-pub const BG_HOVER: Color32 = Color32::from_rgb(17, 23, 28);
-pub const BG_EXTREME: Color32 = Color32::from_rgb(4, 5, 6);
-
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(27, 33, 38);
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(43, 51, 58);
-pub const BORDER_MODAL: Color32 = Color32::from_rgb(60, 70, 79);
+pub const BG_SIDEBAR: Color32 = Color32::from_rgb(8, 9, 11);
+/// Champ de saisie, disque, modale.
+pub const SURFACE: Color32 = Color32::from_rgb(13, 15, 18);
+/// Bouton au repos.
+pub const SURFACE_RAISED: Color32 = Color32::from_rgb(24, 28, 32);
+/// Élément survolé ou sélectionné.
+pub const SURFACE_HOVER: Color32 = Color32::from_rgb(34, 39, 45);
+/// Ligne survolée : plus discrète qu'un bouton.
+pub const ROW_HOVER: Color32 = Color32::from_rgb(15, 18, 21);
+pub const ROW_SELECTED: Color32 = Color32::from_rgb(23, 28, 33);
+/// Fond des barres et graduations.
+pub const TRACK: Color32 = Color32::from_rgb(28, 33, 38);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 241, 244);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 166, 176);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(120, 134, 145);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(118, 130, 140);
 
 pub const ACCENT: Color32 = Color32::from_rgb(159, 182, 198);
 pub const ACCENT_HOVER: Color32 = Color32::from_rgb(184, 203, 216);
@@ -40,53 +41,42 @@ pub fn apply_theme(ctx: &egui::Context) {
 
     let mut visuals = Visuals::dark();
     visuals.panel_fill = BG_CANVAS;
-    visuals.window_fill = BG_MODAL;
+    visuals.window_fill = SURFACE;
     visuals.window_corner_radius = CornerRadius::same(14);
-    visuals.window_stroke = Stroke::new(1.2, BORDER_MODAL);
-    let popup_shadow = egui::Shadow {
-        offset: [0, 8],
-        blur: 20,
+    visuals.window_stroke = Stroke::NONE;
+    let shadow = egui::Shadow {
+        offset: [0, 10],
+        blur: 28,
         spread: 2,
-        color: Color32::from_black_alpha(150),
+        color: Color32::from_black_alpha(190),
     };
-    visuals.popup_shadow = popup_shadow;
-    visuals.window_shadow = popup_shadow;
-    visuals.faint_bg_color = BG_CARD;
-    visuals.extreme_bg_color = BG_EXTREME;
+    visuals.popup_shadow = shadow;
+    visuals.window_shadow = shadow;
+    visuals.faint_bg_color = SURFACE;
+    visuals.extreme_bg_color = SURFACE;
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.hyperlink_color = ACCENT_SKY;
-
     visuals.selection.bg_fill = ACCENT.gamma_multiply(0.28);
     visuals.selection.stroke = Stroke::new(1.0, ACCENT);
 
-    visuals.widgets.noninteractive.bg_fill = BG_CARD;
-    visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(9);
-
-    visuals.widgets.inactive.bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(9);
-
-    visuals.widgets.hovered.bg_fill = BG_HOVER;
-    visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_MODAL);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, TEXT_PRIMARY);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(9);
-
-    visuals.widgets.active.bg_fill = BORDER_STRONG;
-    visuals.widgets.active.weak_bg_fill = BORDER_STRONG;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_HOVER);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5, TEXT_PRIMARY);
-    visuals.widgets.active.corner_radius = CornerRadius::same(9);
-
-    visuals.widgets.open.bg_fill = BG_HOVER;
-    visuals.widgets.open.weak_bg_fill = BG_HOVER;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
-    visuals.widgets.open.corner_radius = CornerRadius::same(9);
+    let widgets = &mut visuals.widgets;
+    for (state, fill) in [
+        (&mut widgets.noninteractive, SURFACE),
+        (&mut widgets.inactive, SURFACE_RAISED),
+        (&mut widgets.hovered, SURFACE_HOVER),
+        (&mut widgets.active, SURFACE_HOVER),
+        (&mut widgets.open, SURFACE_HOVER),
+    ] {
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        state.bg_stroke = Stroke::NONE;
+        state.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+        state.corner_radius = CornerRadius::same(8);
+        state.expansion = 0.0;
+    }
+    visuals.widgets.noninteractive.fg_stroke.color = TEXT_SECONDARY;
+    // Seul contour de l'interface : l'élément qui a le focus du clavier.
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
 
     let mut style = Style {
         visuals,
@@ -109,22 +99,13 @@ pub fn apply_theme(ctx: &egui::Context) {
         .insert(TextStyle::Monospace, FontId::monospace(12.5));
 
     style.interaction.selectable_labels = true;
-    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
-    style.spacing.button_padding = egui::vec2(11.0, 6.0);
-    style.spacing.scroll.bar_width = 7.0;
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    // Barre de défilement fine, sans rail, élargie au survol.
+    style.spacing.scroll = egui::style::ScrollStyle::floating();
 
     ctx.set_theme(egui::Theme::Dark);
     ctx.set_style_of(egui::Theme::Dark, style);
-}
-
-pub fn confidence_color(conf: Confidence) -> Color32 {
-    match conf {
-        Confidence::Certain => OK_GREEN,
-        Confidence::Strong => ACCENT_SKY,
-        Confidence::Medium => WARN_YELLOW,
-        Confidence::Observed => ACCENT_LILAC,
-        Confidence::None => TEXT_MUTED,
-    }
 }
 
 pub fn category_color(cat: SourceCategory) -> Color32 {
@@ -139,19 +120,39 @@ pub fn category_color(cat: SourceCategory) -> Color32 {
     }
 }
 
-/// Teintes assourdies pour la treemap et les graphiques : lisibles sous un texte clair, sur fond noir.
-pub fn palette_color(seed: u32) -> Color32 {
-    const PALETTE: [Color32; 10] = [
-        Color32::from_rgb(74, 105, 128),
-        Color32::from_rgb(146, 98, 72),
-        Color32::from_rgb(70, 118, 94),
-        Color32::from_rgb(108, 92, 146),
-        Color32::from_rgb(140, 112, 62),
-        Color32::from_rgb(58, 116, 118),
-        Color32::from_rgb(142, 82, 104),
-        Color32::from_rgb(100, 118, 70),
-        Color32::from_rgb(76, 98, 158),
-        Color32::from_rgb(110, 118, 126),
+/// Teintes de la treemap, à peine colorées : elles distinguent les propriétaires voisins.
+pub fn treemap_color(seed: u32) -> Color32 {
+    const PALETTE: [Color32; 8] = [
+        Color32::from_rgb(45, 57, 67),
+        Color32::from_rgb(63, 54, 48),
+        Color32::from_rgb(45, 59, 53),
+        Color32::from_rgb(55, 51, 66),
+        Color32::from_rgb(61, 56, 44),
+        Color32::from_rgb(43, 58, 60),
+        Color32::from_rgb(62, 49, 55),
+        Color32::from_rgb(46, 53, 70),
     ];
-    PALETTE[(seed as usize) % PALETTE.len()]
+    PALETTE[seed as usize % PALETTE.len()]
+}
+
+/// Couleurs des courbes, lisibles en trait fin sur fond noir.
+pub fn series_color(index: usize) -> Color32 {
+    const PALETTE: [Color32; 6] = [
+        ACCENT,
+        ACCENT_COPPER,
+        OK_GREEN,
+        ACCENT_LILAC,
+        WARN_YELLOW,
+        ACCENT_SKY,
+    ];
+    PALETTE[index % PALETTE.len()]
+}
+
+/// Une hausse coûte de la place, une baisse en rend.
+pub fn growth_color(delta: i64) -> Color32 {
+    match delta {
+        1.. => WARN_YELLOW,
+        0 => TEXT_SECONDARY,
+        _ => OK_GREEN,
+    }
 }

@@ -1,6 +1,7 @@
 //! Point d'entrée de l'interface graphique `hdg-disk-gui`.
 
 mod app;
+mod background;
 mod cleanup_modal;
 mod fonts;
 mod icons;

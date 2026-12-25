@@ -1,65 +1,63 @@
-//! Vue 2 : Programmes — vue Maître-Détail plein écran, tableau aligné et inspecteur permanent.
+//! Vue Programmes : espace attribué à chaque propriétaire et inspection de ses emplacements.
 
 use std::collections::HashMap;
 
-use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Sense, UiBuilder,
-    Vec2,
+use egui::{Align, Color32, Label, Layout, RichText, Sense, Vec2};
+use hdg_disk_core::{format_bytes, format_signed_bytes, home_dir};
+use hdg_disk_sources::{
+    AttributionReport, OwnerLayer, ProgramUsage, save_user_alias, user_alias_path,
 };
-use hdg_disk_core::{format_bytes, format_signed_bytes};
-use hdg_disk_sources::{AliasTable, AttributionReport, OwnerLayer, ProgramUsage};
 
 use crate::icons::Icon;
 use crate::theme::{
-    ACCENT, ACCENT_COPPER, ACCENT_LILAC, ACCENT_SKY, BG_ELEVATED, BG_HOVER, DANGER_RED, OK_GREEN,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_YELLOW, confidence_color,
+    ACCENT, ACCENT_COPPER, ACCENT_LILAC, ACCENT_SKY, OK_GREEN, TEXT_MUTED, TEXT_SECONDARY,
+    WARN_YELLOW, growth_color,
 };
 use crate::widgets::{
-    ColSpec, card_frame, copy_button, empty_state_card, filter_chip, kpi_card, pill_badge,
-    primary_button, search_input, segmented_bar, status_dot, subtle_card_frame,
-    table_columns_rects, usage_bar,
+    ColSpec, Stat, copy_button, empty_state, filter_chip, mono, page_header, search_input,
+    secondary_button, section_title, segmented_bar, split_row, stats, status_dot, table_header,
+    table_row, text_field, truncated, usage_bar,
 };
 
 #[derive(Default)]
 pub struct ProgramsViewState {
-    pub filter_text: String,
-    pub selected_layer: Option<OwnerLayer>,
-    pub selected_program_idx: Option<usize>,
-    pub alias_key_input: String,
-    pub alias_owner_input: String,
-    pub alias_status: Option<String>,
-    pub growth_by_owner: HashMap<(OwnerLayer, String), i64>,
+    filter_text: String,
+    selected_layer: Option<OwnerLayer>,
+    /// Désigné par sa couche et son nom : son rang change à chaque scan.
+    selected: Option<OwnerKey>,
+    alias_key: String,
+    alias_owner: String,
+    alias_status: Option<String>,
+    pub growth_by_owner: HashMap<OwnerKey, i64>,
 }
 
-const LAYERS: [(OwnerLayer, &str); 6] = [
-    (OwnerLayer::Pacman, "Paquet"),
-    (OwnerLayer::KnownSource, "Source"),
-    (OwnerLayer::ProjectMarker, "Projet"),
-    (OwnerLayer::Xdg, "XDG"),
-    (OwnerLayer::Observed, "Observé"),
-    (OwnerLayer::Orphan, "Orphelin"),
+type OwnerKey = (OwnerLayer, String);
+
+const LAYERS: [(OwnerLayer, &str, Color32); 6] = [
+    (OwnerLayer::Pacman, "Paquets", OK_GREEN),
+    (OwnerLayer::KnownSource, "Sources", ACCENT),
+    (OwnerLayer::ProjectMarker, "Projets", ACCENT_SKY),
+    (OwnerLayer::Xdg, "Applications", ACCENT_COPPER),
+    (OwnerLayer::Observed, "Observés", ACCENT_LILAC),
+    (OwnerLayer::Orphan, "Orphelins", WARN_YELLOW),
 ];
 
-fn layer_color(layer: OwnerLayer) -> Color32 {
-    match layer {
-        OwnerLayer::Pacman => OK_GREEN,
-        OwnerLayer::KnownSource => ACCENT,
-        OwnerLayer::ProjectMarker => ACCENT_SKY,
-        OwnerLayer::Xdg => ACCENT_COPPER,
-        OwnerLayer::Observed => ACCENT_LILAC,
-        OwnerLayer::Orphan => WARN_YELLOW,
-    }
-}
+const COLUMNS: [ColSpec; 4] = [
+    ColSpec::Flex(110.0),
+    ColSpec::Fixed(100.0),
+    ColSpec::Fixed(84.0),
+    ColSpec::Fixed(84.0),
+];
+const ROW_HEIGHT: f32 = 32.0;
+const INSPECTOR_MIN_WIDTH: f32 = 280.0;
+const INSPECTOR_MAX_WIDTH: f32 = 360.0;
+const PANEL_GAP: f32 = 32.0;
 
-fn layer_short(layer: OwnerLayer) -> &'static str {
-    match layer {
-        OwnerLayer::Pacman => "Paquet",
-        OwnerLayer::KnownSource => "Source",
-        OwnerLayer::ProjectMarker => "Projet",
-        OwnerLayer::Xdg => "XDG",
-        OwnerLayer::Observed => "Observé",
-        OwnerLayer::Orphan => "Orphelin",
-    }
+fn layer_color(layer: OwnerLayer) -> Color32 {
+    LAYERS
+        .iter()
+        .find(|(candidate, ..)| *candidate == layer)
+        .map_or(TEXT_MUTED, |&(_, _, color)| color)
 }
 
 pub fn draw_programs_view(
@@ -67,597 +65,327 @@ pub fn draw_programs_view(
     report: Option<&AttributionReport>,
     state: &mut ProgramsViewState,
 ) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(
-                RichText::new("Programmes")
-                    .size(20.0)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-            ui.label(
-                RichText::new(
-                    "Attribution multi-couches des octets alloués et inspection détaillée",
-                )
-                .small()
-                .color(TEXT_SECONDARY),
-            );
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            search_input(ui, &mut state.filter_text, "Filtrer un programme...", 240.0);
-        });
+    page_header(ui, "Programmes", |ui| {
+        search_input(ui, &mut state.filter_text, "Filtrer");
     });
-
     let Some(report) = report else {
-        empty_state_card(
+        empty_state(
             ui,
             Icon::Programs,
-            "Aucune attribution disponible",
-            "Lancez un scan pour attribuer chaque fichier à son paquet, source, projet ou dossier XDG.",
+            "Aucune attribution",
+            "Un scan rattache chaque fichier à son paquet, son projet ou son application.",
         );
         return;
     };
 
-    ui.add_space(10.0);
-    let attributed = report
-        .total_allocated_bytes
-        .saturating_sub(report.orphan_bytes);
-    let attributed_pct = if report.total_allocated_bytes > 0 {
-        attributed as f64 / report.total_allocated_bytes as f64 * 100.0
-    } else {
-        0.0
-    };
-
-    ui.columns(3, |cols| {
-        kpi_card(
-            &mut cols[0],
-            "Total analysé",
-            &format_bytes(report.total_allocated_bytes),
-            &format!("{} propriétaires", report.programs.len()),
-            ACCENT,
-        );
-        kpi_card(
-            &mut cols[1],
-            "Espace attribué",
-            &format!("{attributed_pct:.1}%"),
-            &format_bytes(attributed),
-            OK_GREEN,
-        );
-        kpi_card(
-            &mut cols[2],
-            "Orphelins",
-            &format_bytes(report.orphan_bytes),
-            "Non rattachés aux couches 1 à 5",
-            WARN_YELLOW,
-        );
-    });
-
-    // Compteurs et sommes par couche
-    let mut layer_counts: HashMap<OwnerLayer, usize> = HashMap::new();
-    let mut layer_bytes: HashMap<OwnerLayer, u64> = HashMap::new();
-    for p in &report.programs {
-        *layer_counts.entry(p.layer).or_insert(0) += 1;
-        *layer_bytes.entry(p.layer).or_insert(0) += p.allocated_bytes;
-    }
+    let total = report.total_allocated_bytes;
+    let attributed = total.saturating_sub(report.orphan_bytes);
+    let share = attributed as f64 / total.max(1) as f64 * 100.0;
+    stats(
+        ui,
+        &[
+            Stat::new("Espace analysé", format_bytes(total)),
+            Stat::new("Attribué", format!("{share:.0} %")),
+            Stat::new("Programmes", report.programs.len().to_string()),
+        ],
+    );
+    draw_layers(ui, report, state);
 
     let query = state.filter_text.trim().to_lowercase();
-    let filtered: Vec<(usize, &ProgramUsage)> = report
+    let visible: Vec<&ProgramUsage> = report
         .programs
         .iter()
-        .enumerate()
-        .filter(|(_, p)| {
-            state.selected_layer.is_none_or(|l| p.layer == l)
+        .filter(|p| {
+            state.selected_layer.is_none_or(|layer| p.layer == layer)
                 && (query.is_empty() || p.name.to_lowercase().contains(&query))
         })
         .collect();
+    let Some(&first) = visible.first() else {
+        let (title, hint) = if report.programs.is_empty() {
+            (
+                "Aucun programme reconnu",
+                "Rien dans ce dossier n'a pu être rattaché à un programme.",
+            )
+        } else {
+            (
+                "Aucun résultat",
+                "Aucun programme ne correspond à ce filtre.",
+            )
+        };
+        empty_state(ui, Icon::Search, title, hint);
+        return;
+    };
+    // Le premier programme visible par défaut, pour que l'inspecteur ne soit jamais vide.
+    let selected = visible
+        .iter()
+        .copied()
+        .find(|p| is_selected(state, p))
+        .unwrap_or(first);
 
-    // Auto-sélection du premier élément visible pour garder l'inspecteur utile
-    if !filtered.is_empty()
-        && state
-            .selected_program_idx
-            .is_none_or(|idx| !filtered.iter().any(|&(o, _)| o == idx))
+    let height = ui.available_height();
+    let inspector_width =
+        (ui.available_width() * 0.32).clamp(INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH);
+    let table_width = ui.available_width() - inspector_width - PANEL_GAP;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = PANEL_GAP;
+        let layout = Layout::top_down(Align::Min);
+        ui.allocate_ui_with_layout(Vec2::new(table_width, height), layout, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            draw_table(ui, &visible, selected, total, state);
+        });
+        ui.allocate_ui_with_layout(Vec2::new(inspector_width, height), layout, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.set_width(inspector_width);
+            egui::ScrollArea::vertical()
+                .id_salt("program_inspector")
+                .show(ui, |ui| draw_inspector(ui, selected, total, state));
+        });
+    });
+}
+
+fn is_selected(state: &ProgramsViewState, program: &ProgramUsage) -> bool {
+    state
+        .selected
+        .as_ref()
+        .is_some_and(|(layer, name)| *layer == program.layer && *name == program.name)
+}
+
+/// Répartition par couche d'attribution ; la légende sert de filtre.
+fn draw_layers(ui: &mut egui::Ui, report: &AttributionReport, state: &mut ProgramsViewState) {
+    let shares: Vec<(OwnerLayer, &str, u64, Color32)> = LAYERS
+        .iter()
+        .filter_map(|&(layer, label, color)| {
+            let bytes = if layer == OwnerLayer::Orphan {
+                report.orphan_bytes
+            } else {
+                let owners = report.programs.iter().filter(|p| p.layer == layer);
+                owners.map(|p| p.allocated_bytes).sum()
+            };
+            (bytes > 0).then_some((layer, label, bytes, color))
+        })
+        .collect();
+    if let Some(selected) = state.selected_layer
+        && !shares.iter().any(|&(layer, ..)| layer == selected)
     {
-        state.selected_program_idx = Some(filtered[0].0);
+        state.selected_layer = None;
     }
 
-    ui.add_space(8.0);
+    let segments: Vec<(&str, u64, Color32)> = shares
+        .iter()
+        .map(|&(_, label, bytes, color)| (label, bytes, color))
+        .collect();
+    segmented_bar(ui, &segments);
+    ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
-        if filter_chip(
-            ui,
-            state.selected_layer.is_none(),
-            &format!("Tous ({})", report.programs.len()),
-            None,
-        )
-        .clicked()
-        {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let total = format_bytes(report.total_allocated_bytes);
+        if filter_chip(ui, state.selected_layer.is_none(), "Tous", &total, None).clicked() {
             state.selected_layer = None;
         }
-        for (layer, short_label) in LAYERS {
-            let count = *layer_counts.get(&layer).unwrap_or(&0);
-            if count == 0 {
-                continue;
-            }
+        for (layer, label, bytes, color) in shares {
+            let size = format_bytes(bytes);
+            // Les orphelins n'ont par définition aucun programme à lister.
+            let is_filter = layer != OwnerLayer::Orphan;
             let selected = state.selected_layer == Some(layer);
-            if filter_chip(
-                ui,
-                selected,
-                &format!("{short_label} ({count})"),
-                Some(layer_color(layer)),
-            )
-            .clicked()
-            {
-                state.selected_layer = if selected { None } else { Some(layer) };
+            let chip = ui.add_enabled_ui(is_filter, |ui| {
+                filter_chip(ui, selected, label, &size, Some(color))
+            });
+            if chip.inner.clicked() {
+                state.selected_layer = (!selected).then_some(layer);
             }
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("{} affichés", filtered.len()))
-                    .small()
-                    .color(TEXT_MUTED),
-            );
-        });
     });
-
     ui.add_space(8.0);
-    let total_alloc = report.total_allocated_bytes.max(1) as f64;
-    let max_prog_alloc = report
-        .programs
-        .first()
-        .map(|p| p.allocated_bytes)
-        .unwrap_or(1)
-        .max(1) as f32;
+}
 
-    let avail_w = ui.available_width();
-    let body_h = ui.available_height().max(300.0);
-
-    if avail_w >= 820.0 {
-        let gap = 12.0;
-        let left_w = ((avail_w - gap) * 0.62).max(460.0);
-        let right_w = (avail_w - gap - left_w).max(280.0);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(left_w, body_h),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    draw_programs_table(ui, &filtered, total_alloc, max_prog_alloc, body_h, state);
-                },
-            );
-            ui.add_space(gap);
-            ui.allocate_ui_with_layout(
-                Vec2::new(right_w, body_h),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    let selected_prog = state
-                        .selected_program_idx
-                        .and_then(|idx| report.programs.get(idx));
-                    draw_program_inspector(
-                        ui,
-                        selected_prog,
-                        total_alloc,
-                        &layer_bytes,
-                        body_h,
-                        state,
-                    );
-                },
-            );
+fn draw_table(
+    ui: &mut egui::Ui,
+    programs: &[&ProgramUsage],
+    selected: &ProgramUsage,
+    total: u64,
+    state: &mut ProgramsViewState,
+) {
+    table_header(
+        ui,
+        &COLUMNS,
+        &[
+            ("Programme", Align::Min),
+            ("Part", Align::Min),
+            ("Évolution", Align::Max),
+            ("Taille", Align::Max),
+        ],
+    );
+    let largest = programs.first().map_or(1, |p| p.allocated_bytes).max(1) as f32;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical()
+        .id_salt("programs")
+        .auto_shrink([false, false])
+        .show_rows(ui, ROW_HEIGHT, programs.len(), |ui, range| {
+            for &program in &programs[range] {
+                let is_selected = std::ptr::eq(program, selected);
+                let (row, response) =
+                    table_row(ui, ROW_HEIGHT, &COLUMNS, is_selected, Sense::click());
+                row.cell(ui, 0, Align::Min, |ui| {
+                    status_dot(ui, layer_color(program.layer));
+                    truncated(ui, RichText::new(&program.name));
+                });
+                row.cell(ui, 1, Align::Min, |ui| {
+                    usage_bar(ui, program.allocated_bytes as f32 / largest, 52.0, ACCENT);
+                    let share = program.allocated_bytes as f64 / total.max(1) as f64 * 100.0;
+                    ui.label(mono(format!("{share:.1} %")).size(11.0).color(TEXT_MUTED));
+                });
+                row.cell(ui, 2, Align::Max, |ui| {
+                    if let Some(delta) = growth(state, program) {
+                        let text = mono(format_signed_bytes(delta)).size(11.0);
+                        ui.label(text.color(growth_color(delta)));
+                    }
+                });
+                row.cell(ui, 3, Align::Max, |ui| {
+                    ui.label(mono(format_bytes(program.allocated_bytes)));
+                });
+                if response.clicked() {
+                    state.selected = Some((program.layer, program.name.clone()));
+                    state.alias_key.clear();
+                    state.alias_owner.clear();
+                    state.alias_status = None;
+                }
+            }
         });
-    } else {
-        draw_programs_table(ui, &filtered, total_alloc, max_prog_alloc, 320.0, state);
-        ui.add_space(10.0);
-        let selected_prog = state
-            .selected_program_idx
-            .and_then(|idx| report.programs.get(idx));
-        draw_program_inspector(ui, selected_prog, total_alloc, &layer_bytes, 240.0, state);
+}
+
+/// Évolution depuis le scan précédent, si elle n'est pas nulle.
+fn growth(state: &ProgramsViewState, program: &ProgramUsage) -> Option<i64> {
+    let key = (program.layer, program.name.clone());
+    state
+        .growth_by_owner
+        .get(&key)
+        .copied()
+        .filter(|&delta| delta != 0)
+}
+
+fn draw_inspector(
+    ui: &mut egui::Ui,
+    program: &ProgramUsage,
+    total: u64,
+    state: &mut ProgramsViewState,
+) {
+    ui.label(RichText::new(&program.name).size(17.0).strong());
+    ui.horizontal(|ui| {
+        status_dot(ui, layer_color(program.layer));
+        ui.label(
+            RichText::new(format!(
+                "{}, confiance {}",
+                program.layer.label_fr(),
+                program.confidence.label_fr().to_lowercase()
+            ))
+            .small()
+            .color(TEXT_SECONDARY),
+        );
+    });
+    ui.add_space(12.0);
+
+    let share = program.allocated_bytes as f64 / total.max(1) as f64 * 100.0;
+    let mut rows = vec![
+        (
+            "Alloué",
+            format!("{} ({share:.1} %)", format_bytes(program.allocated_bytes)),
+            TEXT_SECONDARY,
+        ),
+        (
+            "Apparent",
+            format_bytes(program.apparent_bytes),
+            TEXT_SECONDARY,
+        ),
+        (
+            "Fichiers et dossiers",
+            program.entry_count.to_string(),
+            TEXT_SECONDARY,
+        ),
+    ];
+    if let Some(delta) = growth(state, program) {
+        rows.push((
+            "Depuis le scan précédent",
+            format_signed_bytes(delta),
+            growth_color(delta),
+        ));
+    }
+    for (label, value, color) in rows {
+        split_row(
+            ui,
+            20.0,
+            |ui| _ = ui.label(RichText::new(label).color(TEXT_MUTED)),
+            |ui| _ = ui.label(mono(value).color(color)),
+        );
+    }
+
+    if !program.top_paths.is_empty() {
+        ui.add_space(14.0);
+        section_title(ui, "Principaux emplacements");
+    }
+    for (path, size) in &program.top_paths {
+        split_row(
+            ui,
+            24.0,
+            |ui| {
+                truncated(ui, mono(path_end(path)).color(TEXT_SECONDARY)).on_hover_text(path);
+            },
+            |ui| {
+                copy_button(ui, path);
+                ui.label(mono(format_bytes(*size)).color(TEXT_SECONDARY));
+            },
+        );
+    }
+
+    if program.layer == OwnerLayer::Xdg {
+        ui.add_space(14.0);
+        draw_alias_editor(ui, state);
     }
 }
 
-fn draw_programs_table(
-    ui: &mut egui::Ui,
-    filtered: &[(usize, &ProgramUsage)],
-    total_alloc: f64,
-    max_prog_alloc: f32,
-    panel_h: f32,
-    state: &mut ProgramsViewState,
-) {
-    const COL_SPECS: [ColSpec; 4] = [
-        ColSpec::Flex(160.0),
-        ColSpec::Fixed(86.0),
-        ColSpec::Fixed(116.0),
-        ColSpec::Fixed(116.0),
-    ];
-
-    card_frame().inner_margin(Margin::same(10)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.set_min_height((panel_h - 22.0).max(220.0));
-
-        // En-tête aligné avec la zone interne (marge 12 px pour la scrollbar à droite)
-        let hdr_w = ui.available_width();
-        let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(hdr_w, 28.0), Sense::hover());
-        ui.painter()
-            .rect_filled(hdr_rect, CornerRadius::same(6), BG_ELEVATED);
-
-        let hdr_inner = Rect::from_min_max(
-            hdr_rect.min + Vec2::new(8.0, 0.0),
-            hdr_rect.max - Vec2::new(20.0, 0.0),
-        );
-        let hdr_cols = table_columns_rects(hdr_inner, &COL_SPECS, 8.0);
-        if hdr_cols.len() == 4 {
-            paint_header_cell(ui, hdr_cols[0], Align::Min, "Programme");
-            paint_header_cell(ui, hdr_cols[1], Align::Min, "Confiance");
-            paint_header_cell(ui, hdr_cols[2], Align::Min, "Part");
-            paint_header_cell(ui, hdr_cols[3], Align::Max, "Taille");
-        }
-
-        ui.add_space(4.0);
-        if filtered.is_empty() {
-            empty_state_card(
-                ui,
-                Icon::Search,
-                "Aucun programme",
-                "Aucun propriétaire ne correspond à votre recherche.",
-            );
-            return;
-        }
-
-        let row_height = 34.0;
-        let scroll_h = (panel_h - 68.0).max(160.0);
-
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .max_height(scroll_h)
-            .show_rows(ui, row_height, filtered.len(), |ui, row_range| {
-                for row_idx in row_range {
-                    let (orig_idx, prog) = filtered[row_idx];
-                    let selected = state.selected_program_idx == Some(orig_idx);
-                    let pct = prog.allocated_bytes as f64 / total_alloc * 100.0;
-                    let rel = prog.allocated_bytes as f32 / max_prog_alloc;
-                    let conf_col = confidence_color(prog.confidence);
-                    let l_col = layer_color(prog.layer);
-
-                    let row_w = ui.available_width();
-                    let (row_rect, row_resp) =
-                        ui.allocate_exact_size(Vec2::new(row_w, row_height - 2.0), Sense::click());
-                    let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
-
-                    if selected {
-                        ui.painter().rect_filled(
-                            row_rect,
-                            CornerRadius::same(6),
-                            ACCENT.gamma_multiply(0.18),
-                        );
-                    } else if row_resp.hovered() {
-                        ui.painter()
-                            .rect_filled(row_rect, CornerRadius::same(6), BG_HOVER);
-                    } else if row_idx % 2 == 1 {
-                        ui.painter().rect_filled(
-                            row_rect,
-                            CornerRadius::same(6),
-                            BG_ELEVATED.gamma_multiply(0.38),
-                        );
-                    }
-
-                    if row_resp.clicked() {
-                        state.selected_program_idx = Some(orig_idx);
-                        if prog.layer == OwnerLayer::Xdg {
-                            state.alias_owner_input = prog.name.clone();
-                        }
-                    }
-
-                    let row_inner = row_rect.shrink2(Vec2::new(8.0, 2.0));
-                    let cols = table_columns_rects(row_inner, &COL_SPECS, 8.0);
-                    if cols.len() != 4 {
-                        continue;
-                    }
-
-                    // Col 0 : point couleur couche + nom + tag couche discret
-                    let mut c0 = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(cols[0])
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    c0.set_clip_rect(cols[0]);
-                    status_dot(&mut c0, l_col, 7.0);
-                    c0.add(
-                        egui::Label::new(RichText::new(&prog.name).strong().color(if selected {
-                            ACCENT
-                        } else {
-                            TEXT_PRIMARY
-                        }))
-                        .truncate(),
-                    );
-                    c0.label(
-                        RichText::new(layer_short(prog.layer))
-                            .small()
-                            .color(TEXT_MUTED),
-                    );
-
-                    // Col 1 : badge confiance
-                    let mut c1 = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(cols[1])
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    c1.set_clip_rect(cols[1]);
-                    pill_badge(&mut c1, prog.confidence.label_fr(), conf_col);
-
-                    // Col 2 : barre de part + pourcentage
-                    let mut c2 = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(cols[2])
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    c2.set_clip_rect(cols[2]);
-                    usage_bar(&mut c2, rel, 60.0, 6.0, conf_col);
-                    c2.label(
-                        RichText::new(format!("{pct:>4.1}%"))
-                            .monospace()
-                            .small()
-                            .color(TEXT_SECONDARY),
-                    );
-
-                    // Col 3 : taille allouée (+ delta si dispo)
-                    let mut c3 = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(cols[3])
-                            .layout(Layout::right_to_left(Align::Center)),
-                    );
-                    c3.set_clip_rect(cols[3]);
-                    c3.label(
-                        RichText::new(format_bytes(prog.allocated_bytes))
-                            .monospace()
-                            .small()
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    if let Some(&delta) =
-                        state.growth_by_owner.get(&(prog.layer, prog.name.clone()))
-                        && delta != 0
-                    {
-                        let col = if delta > 0 { DANGER_RED } else { OK_GREEN };
-                        c3.label(
-                            RichText::new(format_signed_bytes(delta))
-                                .monospace()
-                                .small()
-                                .color(col),
-                        );
-                    }
-                }
-            });
-    });
+/// Les deux derniers éléments d'un chemin : son début est souvent commun à toute la liste.
+fn path_end(path: &str) -> &str {
+    let mut separators = path.rmatch_indices('/').map(|(index, _)| index);
+    match separators.nth(1) {
+        Some(index) if index > 0 => &path[index + 1..],
+        _ => path,
+    }
 }
 
-fn draw_program_inspector(
-    ui: &mut egui::Ui,
-    prog: Option<&ProgramUsage>,
-    total_alloc: f64,
-    layer_bytes: &HashMap<OwnerLayer, u64>,
-    panel_h: f32,
-    state: &mut ProgramsViewState,
-) {
-    card_frame().inner_margin(Margin::same(14)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.set_min_height((panel_h - 30.0).max(200.0));
-
-        let Some(prog) = prog else {
-            empty_state_card(
-                ui,
-                Icon::Programs,
-                "Aucun programme sélectionné",
-                "Cliquez sur une ligne du tableau pour afficher ses emplacements.",
-            );
-            return;
-        };
-
-        let conf_col = confidence_color(prog.confidence);
-        let l_col = layer_color(prog.layer);
-        let pct = prog.allocated_bytes as f64 / total_alloc * 100.0;
-
-        ui.label(
-            RichText::new(&prog.name)
-                .size(17.5)
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            pill_badge(ui, prog.layer.label_fr(), l_col);
-            pill_badge(ui, prog.confidence.label_fr(), conf_col);
+/// Associe un dossier d'application à un autre programme.
+fn draw_alias_editor(ui: &mut egui::Ui, state: &mut ProgramsViewState) {
+    section_title(ui, "Corriger l'attribution");
+    let width = ui.available_width();
+    text_field(
+        ui,
+        &mut state.alias_key,
+        "Dossier, par exemple .mozilla",
+        width,
+    );
+    text_field(ui, &mut state.alias_owner, "Programme", width);
+    let (key, owner) = (state.alias_key.trim(), state.alias_owner.trim());
+    let is_complete = !key.is_empty() && !owner.is_empty();
+    let save = ui.add_enabled_ui(is_complete, |ui| secondary_button(ui, "Enregistrer"));
+    if save.inner.clicked() {
+        let path = user_alias_path(&home_dir());
+        state.alias_status = Some(match save_user_alias(&path, key, owner) {
+            Ok(()) => "Enregistré : pris en compte au prochain scan.".into(),
+            Err(err) => format!("Erreur : {err:#}"),
         });
-
-        ui.add_space(10.0);
-        subtle_card_frame()
-            .inner_margin(Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.columns(2, |cols| {
-                    metric_pair(&mut cols[0], "Alloué", &format_bytes(prog.allocated_bytes));
-                    metric_pair(&mut cols[1], "Part du disque", &format!("{pct:.2}%"));
-                });
-                ui.add_space(6.0);
-                ui.columns(2, |cols| {
-                    metric_pair(&mut cols[0], "Apparent", &format_bytes(prog.apparent_bytes));
-                    metric_pair(&mut cols[1], "Entrées", &prog.entry_count.to_string());
-                });
-                if let Some(&delta) = state.growth_by_owner.get(&(prog.layer, prog.name.clone()))
-                    && delta != 0
-                {
-                    ui.add_space(6.0);
-                    let col = if delta > 0 { DANGER_RED } else { OK_GREEN };
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Croissance :").small().color(TEXT_MUTED));
-                        ui.label(
-                            RichText::new(format_signed_bytes(delta))
-                                .monospace()
-                                .small()
-                                .strong()
-                                .color(col),
-                        );
-                    });
-                }
-            });
-
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new("Principaux emplacements")
-                .small()
-                .strong()
-                .color(TEXT_SECONDARY),
-        );
-        ui.add_space(4.0);
-
-        let paths_max_h = if prog.layer == OwnerLayer::Xdg {
-            (panel_h - 335.0).max(90.0)
-        } else {
-            (panel_h - 245.0).max(110.0)
-        };
-
-        subtle_card_frame()
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical()
-                    .id_salt("prog_inspector_paths")
-                    .auto_shrink([false, false])
-                    .max_height(paths_max_h)
-                    .show(ui, |ui| {
-                        if prog.top_paths.is_empty() {
-                            ui.label(
-                                RichText::new("Aucun chemin détaillé enregistré.")
-                                    .small()
-                                    .color(TEXT_MUTED),
-                            );
-                        }
-                        for (path, size) in &prog.top_paths {
-                            ui.horizontal(|ui| {
-                                status_dot(ui, l_col, 6.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(path).monospace().small().color(TEXT_PRIMARY),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(path);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    copy_button(ui, path);
-                                    ui.label(
-                                        RichText::new(format_bytes(*size))
-                                            .monospace()
-                                            .small()
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                });
-                            });
-                            ui.add_space(2.0);
-                        }
-                    });
-            });
-
-        if prog.layer == OwnerLayer::Xdg {
-            ui.add_space(8.0);
-            subtle_card_frame()
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new("Corriger l'alias XDG")
-                            .small()
-                            .strong()
-                            .color(TEXT_SECONDARY),
-                    );
-                    ui.add_space(4.0);
-                    let field_w = ui.available_width().max(120.0);
-                    card_frame()
-                        .inner_margin(Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.alias_key_input)
-                                    .frame(egui::Frame::NONE)
-                                    .hint_text("clé dossier (ex: .mozilla)")
-                                    .desired_width(field_w - 16.0),
-                            );
-                        });
-                    card_frame()
-                        .inner_margin(Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.alias_owner_input)
-                                    .frame(egui::Frame::NONE)
-                                    .hint_text("programme cible")
-                                    .desired_width(field_w - 16.0),
-                            );
-                        });
-                    if primary_button(ui, "Enregistrer l'alias").clicked()
-                        && !state.alias_key_input.trim().is_empty()
-                        && !state.alias_owner_input.trim().is_empty()
-                    {
-                        let home = std::env::var_os("HOME")
-                            .map(std::path::PathBuf::from)
-                            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
-                        let path = home.join(".config/hdg-disk/aliases.toml");
-                        let mut table = AliasTable::load_with_file(&path);
-                        match table.save_alias(
-                            state.alias_key_input.trim(),
-                            state.alias_owner_input.trim(),
-                            &path,
-                        ) {
-                            Ok(()) => {
-                                state.alias_status =
-                                    Some(format!("Alias enregistré dans {}", path.display()));
-                            }
-                            Err(e) => {
-                                state.alias_status = Some(format!("Erreur : {e}"));
-                            }
-                        }
-                    }
-                    if let Some(msg) = &state.alias_status {
-                        ui.label(RichText::new(msg).small().color(TEXT_MUTED));
-                    }
-                });
-        }
-
-        // Répartition globale par couche en pied d'inspecteur
-        let mut layer_segs: Vec<(&str, u64, Color32)> = LAYERS
-            .iter()
-            .filter_map(|&(layer, label)| {
-                let bytes = *layer_bytes.get(&layer).unwrap_or(&0);
-                (bytes > 0).then(|| (label, bytes, layer_color(layer)))
-            })
-            .collect();
-        layer_segs.sort_unstable_by_key(|s| std::cmp::Reverse(s.1));
-        if !layer_segs.is_empty() {
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("Répartition globale par couche")
-                    .small()
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(4.0);
-            segmented_bar(ui, &layer_segs, 8.0);
-        }
-    });
+    }
+    if let Some(message) = &state.alias_status {
+        ui.add(Label::new(RichText::new(message).small().color(TEXT_MUTED)).wrap());
+    }
 }
 
-fn paint_header_cell(ui: &mut egui::Ui, rect: Rect, align: Align, text: &str) {
-    let layout = if align == Align::Max {
-        Layout::right_to_left(Align::Center)
-    } else {
-        Layout::left_to_right(Align::Center)
-    };
-    let mut cell = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout));
-    cell.set_clip_rect(rect);
-    cell.label(RichText::new(text).small().strong().color(TEXT_MUTED));
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn metric_pair(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(RichText::new(label).small().color(TEXT_MUTED));
-        ui.label(
-            RichText::new(value)
-                .monospace()
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
-    });
+    #[test]
+    fn long_paths_keep_their_end() {
+        assert_eq!(path_end("/home/a/projet/target"), "projet/target");
+        assert_eq!(path_end("/home/a"), "/home/a");
+        assert_eq!(path_end("/usr"), "/usr");
+        assert_eq!(path_end("relatif"), "relatif");
+    }
 }

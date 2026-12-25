@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use hdg_disk_core::MountTable;
+use hdg_disk_core::xdg_dir;
 
 use super::protect::is_plain_absolute;
 
@@ -42,12 +43,8 @@ pub fn move_to_xdg_trash(path: &Path) -> Result<PathBuf> {
 }
 
 /// Corbeille personnelle (`$XDG_DATA_HOME/Trash`).
-pub(super) fn home_trash_dir() -> Result<PathBuf> {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .context("HOME / XDG_DATA_HOME introuvable")?;
-    Ok(data_home.join("Trash"))
+pub(super) fn home_trash_dir() -> PathBuf {
+    xdg_dir("XDG_DATA_HOME", ".local/share").join("Trash")
 }
 
 /// Vide définitivement une corbeille.
@@ -119,7 +116,7 @@ struct TrashDir {
 impl TrashDir {
     fn home() -> Result<Self> {
         Ok(Self {
-            root: home_trash_dir()?,
+            root: home_trash_dir(),
             topdir: None,
         })
     }

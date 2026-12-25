@@ -10,7 +10,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use hdg_disk_core::{Confidence, NodeId, ScanTree};
+use hdg_disk_core::{Confidence, FileKind, NodeId, ScanTree, home_dir};
 use serde::{Deserialize, Serialize};
 
 use crate::command::{CommandError, CommandOutput, CommandRunner};
@@ -87,12 +87,9 @@ impl<'a> DetectorContext<'a> {
         tree: Option<&'a ScanTree>,
         runner: &'a dyn CommandRunner,
     ) -> Self {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/root"));
         Self {
             root,
-            home,
+            home: home_dir(),
             pacman,
             tree,
             runner,
@@ -135,25 +132,22 @@ impl<'a> DetectorContext<'a> {
         measure_dir_fs(path)
     }
 
-    /// Parcourt les répertoires dans l'arbre scanné s'il est disponible.
-    pub fn find_dirs_matching<F>(&self, mut pred: F) -> Vec<PathBuf>
-    where
-        F: FnMut(&Path) -> bool,
-    {
-        if let Some(tree) = self.tree {
-            let mut out = Vec::new();
-            for idx in 0..tree.nodes.len() {
+    /// Nœuds de l'arbre scanné du type voulu dont le nom satisfait `matches_name`.
+    pub fn find_in_tree(
+        &self,
+        kind: FileKind,
+        matches_name: impl Fn(&[u8]) -> bool,
+    ) -> impl Iterator<Item = (&'a ScanTree, NodeId)> {
+        self.tree.into_iter().flat_map(move |tree| {
+            let mut found = Vec::new();
+            for (idx, node) in tree.nodes.iter().enumerate() {
                 let id = NodeId(idx as u32);
-                if tree.nodes[idx].kind == hdg_disk_core::FileKind::Directory {
-                    let p = tree.node_path(id);
-                    if pred(&p) {
-                        out.push(p);
-                    }
+                if node.kind == kind && matches_name(tree.node_name_bytes(id)) {
+                    found.push((tree, id));
                 }
             }
-            return out;
-        }
-        Vec::new()
+            found
+        })
     }
 }
 
@@ -198,12 +192,9 @@ pub fn run_all_detectors(ctx: &DetectorContext<'_>) -> Vec<SourceFinding> {
 /// Mesure récursive d'un chemin sur disque avec déduplication des liens durs.
 /// Retourne `(allocated_bytes, apparent_bytes, permission_denied_encountered)`.
 pub fn measure_dir_fs(root: &Path) -> (u64, u64, bool) {
-    let Ok(root_meta) = fs::symlink_metadata(root) else {
-        let denied = matches!(
-            fs::symlink_metadata(root),
-            Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied
-        );
-        return (0, 0, denied);
+    let root_meta = match fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(err) => return (0, 0, err.kind() == std::io::ErrorKind::PermissionDenied),
     };
 
     if !root_meta.is_dir() {

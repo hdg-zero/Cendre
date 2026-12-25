@@ -1,27 +1,27 @@
-//! Vue 1 : Tableau de bord des sources Arch Linux détectées + aide (?) + nettoyage sûr.
+//! Vue Sources : postes de stockage connus, leur explication et leur nettoyage.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use egui::{Align, Color32, Layout, Margin, RichText};
+use egui::{Align, Color32, Label, Margin, RichText, Sense};
 use hdg_disk_core::format_bytes;
 use hdg_disk_sources::{CleanupActionId, CleanupRequest, SourceCategory, SourceFinding};
 
-use crate::icons::Icon;
+use crate::icons::{Icon, paint_icon};
 use crate::theme::{
     ACCENT, ACCENT_SKY, OK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_YELLOW,
     category_color,
 };
 use crate::widgets::{
-    card_frame, empty_state_card, filter_chip, help_badge, kpi_card, pill_badge, search_input,
-    secondary_button, segmented_bar, status_dot, subtle_card_frame, usage_bar,
+    ColSpec, Stat, empty_state, filter_chip, metric, mono, page_header, quiet_button, search_input,
+    segmented_bar, stats, status_dot, table_header, table_row, truncated, usage_bar,
 };
 
 #[derive(Default)]
 pub struct SourcesViewState {
-    pub filter_text: String,
-    pub selected_category: Option<SourceCategory>,
-    pub pinned_help: HashSet<String>,
+    filter_text: String,
+    selected_category: Option<SourceCategory>,
+    /// Identifiant de la source dépliée.
+    expanded: Option<String>,
 }
 
 const CATEGORIES: [SourceCategory; 7] = [
@@ -34,14 +34,26 @@ const CATEGORIES: [SourceCategory; 7] = [
     SourceCategory::Desktop,
 ];
 
-pub(crate) struct SourceHelpInfo {
-    pub what_it_is: &'static str,
-    pub delete_impact: &'static str,
-    pub safety_label: &'static str,
-    pub safety_color: Color32,
+const COLUMNS: [ColSpec; 4] = [
+    ColSpec::Flex(200.0),
+    ColSpec::Fixed(150.0),
+    ColSpec::Fixed(84.0),
+    ColSpec::Fixed(84.0),
+];
+const ROW_HEIGHT: f32 = 38.0;
+const ITEM_HEIGHT: f32 = 28.0;
+const MAX_ITEMS: usize = 25;
+/// Retrait du contenu déplié, aligné sur le nom de la source.
+const DETAIL_INDENT: i8 = 46;
+
+struct SourceHelpInfo {
+    what_it_is: &'static str,
+    delete_impact: &'static str,
+    safety_label: &'static str,
+    safety_color: Color32,
 }
 
-pub(crate) fn source_help_info(id: &str) -> SourceHelpInfo {
+fn source_help_info(id: &str) -> SourceHelpInfo {
     match id {
         "cargo_targets" => SourceHelpInfo {
             what_it_is: "Artefacts de compilation Rust (dossiers target/ contenant bibliothèques intermédiaires et binaires debug/release).",
@@ -51,7 +63,7 @@ pub(crate) fn source_help_info(id: &str) -> SourceHelpInfo {
         },
         "cargo_rustup_cache" => SourceHelpInfo {
             what_it_is: "Crates téléchargés (~/.cargo/registry, ~/.cargo/git) et chaînes d'outils Rust installées (~/.rustup/toolchains).",
-            delete_impact: "Nettoie les anciennes crates inutilisées (`cargo clean gc`). Aucun impact sur vos projets ; les crates manquantes seront retéléchargées si besoin.",
+            delete_impact: "Nettoie les anciennes crates inutilisées. Aucun impact sur vos projets ; les crates manquantes seront retéléchargées si besoin.",
             safety_label: "Sûr",
             safety_color: OK_GREEN,
         },
@@ -141,141 +153,45 @@ pub(crate) fn source_help_info(id: &str) -> SourceHelpInfo {
         },
         _ => SourceHelpInfo {
             what_it_is: "Poste de stockage détecté automatiquement par le catalogue Arch de hdg-disk.",
-            delete_impact: "Utilisez 'Simuler / Nettoyer' pour afficher la commande exacte et le gain réel avant toute modification.",
+            delete_impact: "« Nettoyer » affiche la commande exacte et le gain estimé avant toute modification.",
             safety_label: "Vérification requise",
             safety_color: ACCENT_SKY,
         },
     }
 }
 
+/// Affiche la vue. Renvoie les nettoyages demandés, à simuler avant toute exécution.
 pub fn draw_sources_view(
     ui: &mut egui::Ui,
     findings: &[SourceFinding],
     state: &mut SourcesViewState,
-) -> Option<CleanupRequest> {
-    let mut requested_cleanup: Option<CleanupRequest> = None;
-
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(
-                RichText::new("Sources Arch détectées")
-                    .size(20.0)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-            ui.label(
-                RichText::new(
-                    "Postes de stockage connus — survolez ou cliquez sur (?) pour comprendre chaque poste",
-                )
-                .small()
-                .color(TEXT_SECONDARY),
-            );
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            search_input(ui, &mut state.filter_text, "Filtrer une source...", 240.0);
-        });
+) -> Vec<CleanupRequest> {
+    page_header(ui, "Sources", |ui| {
+        search_input(ui, &mut state.filter_text, "Filtrer");
     });
-
     if findings.is_empty() {
-        empty_state_card(
+        empty_state(
             ui,
             Icon::Sources,
             "Aucune source détectée",
-            "Lancez un scan sur / ou ~ pour identifier les caches Arch, Cargo, conteneurs et journaux.",
+            "Un scan recense les caches, journaux, conteneurs et paquets inutiles.",
         );
-        return None;
+        return Vec::new();
     }
 
-    ui.add_space(10.0);
-    let total_bytes: u64 = findings.iter().map(|f| f.allocated_bytes).sum();
-    let top_finding = findings.iter().max_by_key(|f| f.allocated_bytes);
+    let total: u64 = findings.iter().map(|f| f.allocated_bytes).sum();
+    let count = findings.len().to_string();
+    stats(
+        ui,
+        &[
+            Stat::new("Espace identifié", format_bytes(total)),
+            Stat::new("Sources", count),
+        ],
+    );
+    draw_categories(ui, findings, total, state);
 
-    ui.columns(3, |cols| {
-        kpi_card(
-            &mut cols[0],
-            "Espace identifié",
-            &format_bytes(total_bytes),
-            &format!("{} postes détectés", findings.len()),
-            ACCENT,
-        );
-        let actionable_count = findings.iter().filter(|f| f.action_id.is_some()).count();
-        kpi_card(
-            &mut cols[1],
-            "Actions disponibles",
-            &actionable_count.to_string(),
-            "Nettoyables avec simulation préalable",
-            ACCENT_SKY,
-        );
-        if let Some(top) = top_finding {
-            kpi_card(
-                &mut cols[2],
-                "Poste principal",
-                &format_bytes(top.allocated_bytes),
-                &top.name,
-                category_color(top.category),
-            );
-        }
-    });
-
-    // Répartition globale par catégorie
-    ui.add_space(8.0);
-    let mut by_cat: HashMap<SourceCategory, u64> = HashMap::new();
-    let mut count_by_cat: HashMap<SourceCategory, usize> = HashMap::new();
-    for f in findings {
-        *by_cat.entry(f.category).or_insert(0) += f.allocated_bytes;
-        *count_by_cat.entry(f.category).or_insert(0) += 1;
-    }
-    let mut segments: Vec<(&str, u64, Color32)> = CATEGORIES
-        .iter()
-        .filter_map(|&cat| {
-            let bytes = *by_cat.get(&cat).unwrap_or(&0);
-            (bytes > 0).then(|| (cat.label_fr(), bytes, category_color(cat)))
-        })
-        .collect();
-    segments.sort_unstable_by_key(|s| std::cmp::Reverse(s.1));
-
-    if !segments.is_empty() {
-        card_frame()
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Répartition par catégorie")
-                            .small()
-                            .strong()
-                            .color(TEXT_SECONDARY),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("Total : {}", format_bytes(total_bytes)))
-                                .small()
-                                .monospace()
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                });
-                ui.add_space(5.0);
-                segmented_bar(ui, &segments, 10.0);
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    for &(label, bytes, col) in &segments {
-                        status_dot(ui, col, 8.0);
-                        ui.label(
-                            RichText::new(format!("{label} ({})", format_bytes(bytes)))
-                                .small()
-                                .color(TEXT_SECONDARY),
-                        );
-                        ui.add_space(8.0);
-                    }
-                });
-            });
-    }
-
-    // Filtres par catégorie avec compteurs
     let query = state.filter_text.trim().to_lowercase();
-    let filtered: Vec<&SourceFinding> = findings
+    let visible: Vec<&SourceFinding> = findings
         .iter()
         .filter(|f| {
             state.selected_category.is_none_or(|c| f.category == c)
@@ -284,277 +200,227 @@ pub fn draw_sources_view(
                     || f.program.to_lowercase().contains(&query))
         })
         .collect();
-
-    ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        if filter_chip(
-            ui,
-            state.selected_category.is_none(),
-            &format!("Toutes ({})", findings.len()),
-            None,
-        )
-        .clicked()
-        {
-            state.selected_category = None;
-        }
-        for cat in CATEGORIES {
-            let count = *count_by_cat.get(&cat).unwrap_or(&0);
-            if count == 0 {
-                continue;
-            }
-            let selected = state.selected_category == Some(cat);
-            let label = format!("{} ({count})", cat.label_fr());
-            if filter_chip(ui, selected, &label, Some(category_color(cat))).clicked() {
-                state.selected_category = if selected { None } else { Some(cat) };
-            }
-        }
-    });
-
-    ui.add_space(8.0);
-    let max_bytes = findings
-        .iter()
-        .map(|f| f.allocated_bytes)
-        .max()
-        .unwrap_or(1)
-        .max(1) as f32;
-    let total_f64 = total_bytes.max(1) as f64;
-
-    if filtered.is_empty() {
-        empty_state_card(
+    if visible.is_empty() {
+        empty_state(
             ui,
             Icon::Search,
             "Aucun résultat",
-            "Aucune source ne correspond aux filtres sélectionnés.",
+            "Aucune source ne correspond à ce filtre.",
         );
-        return None;
+        return Vec::new();
     }
 
-    let avail_w = ui.available_width();
-    let use_two_cols = filtered.len() >= 2 && avail_w >= 760.0;
-
+    table_header(
+        ui,
+        &COLUMNS,
+        &[
+            ("Source", Align::Min),
+            ("Part", Align::Min),
+            ("Taille", Align::Max),
+        ],
+    );
+    let mut requests = Vec::new();
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if use_two_cols {
-                ui.columns(2, |cols| {
-                    for (idx, &f) in filtered.iter().enumerate() {
-                        let col_ui = &mut cols[idx % 2];
-                        if let Some(req) = draw_source_card(col_ui, f, max_bytes, total_f64, state)
-                        {
-                            requested_cleanup = Some(req);
-                        }
-                        col_ui.add_space(8.0);
-                    }
-                });
-            } else {
-                for &f in &filtered {
-                    if let Some(req) = draw_source_card(ui, f, max_bytes, total_f64, state) {
-                        requested_cleanup = Some(req);
-                    }
-                    ui.add_space(8.0);
-                }
+            for finding in visible {
+                draw_source(ui, finding, total, state, &mut requests);
             }
         });
-
-    requested_cleanup
+    requests
 }
 
-fn draw_source_card(
+/// Répartition par catégorie ; la légende sert de filtre.
+fn draw_categories(
     ui: &mut egui::Ui,
-    f: &SourceFinding,
-    max_bytes: f32,
-    total_f64: f64,
+    findings: &[SourceFinding],
+    total: u64,
     state: &mut SourcesViewState,
-) -> Option<CleanupRequest> {
-    let mut requested_cleanup = None;
-    let cat_col = category_color(f.category);
-    let help = source_help_info(&f.id);
-    let is_pinned = state.pinned_help.contains(&f.id);
-    let share_pct = f.allocated_bytes as f64 / total_f64 * 100.0;
+) {
+    let mut shares: Vec<(SourceCategory, u64)> = CATEGORIES
+        .iter()
+        .filter_map(|&category| {
+            let sizes = findings.iter().filter(|f| f.category == category);
+            let bytes = sizes.map(|f| f.allocated_bytes).sum();
+            (bytes > 0).then_some((category, bytes))
+        })
+        .collect();
+    shares.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
+    // Un nouveau scan peut faire disparaître la catégorie filtrée, et avec elle son filtre.
+    if let Some(selected) = state.selected_category
+        && !shares.iter().any(|&(category, _)| category == selected)
+    {
+        state.selected_category = None;
+    }
 
-    card_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-
-        // Ligne 1 : catégorie + aide (?) + taille à droite
-        ui.horizontal(|ui| {
-            pill_badge(ui, f.category.label_fr(), cat_col);
-            let help_resp = help_badge(
-                ui,
-                is_pinned,
-                &f.name,
-                help.what_it_is,
-                help.delete_impact,
-                help.safety_label,
-                help.safety_color,
-            );
-            if help_resp.clicked() {
-                if is_pinned {
-                    state.pinned_help.remove(&f.id);
-                } else {
-                    state.pinned_help.insert(f.id.clone());
-                }
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("({share_pct:.1}%)"))
-                        .small()
-                        .monospace()
-                        .color(TEXT_MUTED),
-                );
-                ui.label(
-                    RichText::new(format_bytes(f.allocated_bytes))
-                        .monospace()
-                        .size(14.5)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-            });
-        });
-
-        ui.add_space(4.0);
-        // Ligne 2 : nom du poste + programme rattaché
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&f.name)
-                        .size(14.5)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                )
-                .truncate(),
-            );
-            ui.label(RichText::new(&f.program).small().color(TEXT_MUTED));
-        });
-
-        ui.add_space(6.0);
-        let ratio = f.allocated_bytes as f32 / max_bytes;
-        let bar_w = ui.available_width().max(80.0);
-        usage_bar(ui, ratio, bar_w, 5.0, cat_col);
-
-        if is_pinned {
-            ui.add_space(8.0);
-            subtle_card_frame()
-                .inner_margin(Margin::same(9))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        pill_badge(ui, help.safety_label, help.safety_color);
-                        ui.label(
-                            RichText::new("Fiche d'aide")
-                                .small()
-                                .strong()
-                                .color(TEXT_SECONDARY),
-                        );
-                    });
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Qu'est-ce que c'est ?")
-                            .small()
-                            .strong()
-                            .color(TEXT_MUTED),
-                    );
-                    ui.label(RichText::new(help.what_it_is).small().color(TEXT_PRIMARY));
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Effet de la suppression")
-                            .small()
-                            .strong()
-                            .color(TEXT_MUTED),
-                    );
-                    ui.label(
-                        RichText::new(help.delete_impact)
-                            .small()
-                            .color(TEXT_SECONDARY),
-                    );
-                });
+    let segments: Vec<(&str, u64, Color32)> = shares
+        .iter()
+        .map(|&(category, bytes)| (category.label_fr(), bytes, category_color(category)))
+        .collect();
+    segmented_bar(ui, &segments);
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let all = state.selected_category.is_none();
+        if filter_chip(ui, all, "Toutes", &format_bytes(total), None).clicked() {
+            state.selected_category = None;
         }
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                if f.apparent_bytes != f.allocated_bytes {
-                    ui.label(
-                        RichText::new(format!("Apparent : {}", format_bytes(f.apparent_bytes)))
-                            .small()
-                            .color(TEXT_MUTED),
-                    );
-                }
-                if let Some(notes) = &f.notes {
-                    ui.add(
-                        egui::Label::new(RichText::new(notes).small().color(TEXT_SECONDARY))
-                            .truncate(),
-                    )
-                    .on_hover_text(notes);
-                }
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(action_id) = &f.action_id
-                    && secondary_button(ui, "Simuler / Nettoyer").clicked()
-                {
-                    let first_path: Option<PathBuf> = f.paths.first().cloned();
-                    requested_cleanup = Some(build_cleanup_request(action_id, first_path));
-                }
-            });
-        });
-
-        if !f.items.is_empty() {
-            ui.add_space(4.0);
-            egui::CollapsingHeader::new(
-                RichText::new(format!("Détails ({} éléments)", f.items.len()))
-                    .small()
-                    .color(TEXT_SECONDARY),
-            )
-            .id_salt(&f.id)
-            .show(ui, |ui| {
-                for item in f.items.iter().take(25) {
-                    ui.horizontal(|ui| {
-                        status_dot(ui, cat_col.gamma_multiply(0.8), 6.0);
-                        let item_label = ui.add(
-                            egui::Label::new(
-                                RichText::new(&item.label).small().color(TEXT_PRIMARY),
-                            )
-                            .truncate(),
-                        );
-                        if let Some(p) = &item.path {
-                            item_label.on_hover_text(p.display().to_string());
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if let (Some(action_id), Some(p)) = (&f.action_id, &item.path)
-                                && secondary_button(ui, "Nettoyer").clicked()
-                            {
-                                requested_cleanup =
-                                    Some(build_cleanup_request(action_id, Some(p.clone())));
-                            }
-                            ui.label(
-                                RichText::new(format_bytes(item.allocated_bytes))
-                                    .monospace()
-                                    .small()
-                                    .color(TEXT_SECONDARY),
-                            );
-                        });
-                    });
-                }
-            });
+        for (category, bytes) in shares {
+            let selected = state.selected_category == Some(category);
+            let dot = Some(category_color(category));
+            let size = format_bytes(bytes);
+            if filter_chip(ui, selected, category.label_fr(), &size, dot).clicked() {
+                state.selected_category = (!selected).then_some(category);
+            }
         }
     });
-
-    requested_cleanup
+    ui.add_space(8.0);
 }
 
-fn build_cleanup_request(action_id: &str, candidate_path: Option<PathBuf>) -> CleanupRequest {
-    let is_root_whitelisted =
-        CleanupActionId::parse(action_id).is_some_and(|id| id.allowed_in_root_helper());
-    CleanupRequest {
-        action_id: action_id.to_string(),
-        path: if is_root_whitelisted {
-            None
+fn draw_source(
+    ui: &mut egui::Ui,
+    finding: &SourceFinding,
+    total: u64,
+    state: &mut SourcesViewState,
+    requests: &mut Vec<CleanupRequest>,
+) {
+    let expanded = state.expanded.as_deref() == Some(&finding.id);
+    let share = finding.allocated_bytes as f32 / total.max(1) as f32;
+
+    let (row, response) = table_row(ui, ROW_HEIGHT, &COLUMNS, expanded, Sense::click());
+    row.cell(ui, 0, Align::Min, |ui| {
+        let chevron = if expanded {
+            Icon::ChevronDown
         } else {
-            candidate_path
-        },
-        keep_count: None,
-        permanent: false,
+            Icon::ChevronRight
+        };
+        paint_icon(ui, chevron, 10.0, TEXT_MUTED);
+        status_dot(ui, category_color(finding.category));
+        truncated(ui, RichText::new(&finding.name).color(TEXT_PRIMARY));
+    });
+    row.cell(ui, 1, Align::Min, |ui| {
+        usage_bar(ui, share, 90.0, ACCENT);
+        ui.label(
+            mono(format!("{:.0} %", share * 100.0))
+                .size(11.0)
+                .color(TEXT_MUTED),
+        );
+    });
+    row.cell(ui, 2, Align::Max, |ui| {
+        ui.label(mono(format_bytes(finding.allocated_bytes)));
+    });
+    row.cell(ui, 3, Align::Max, |ui| {
+        let targets = cleanup_requests(finding, None);
+        if !targets.is_empty() && quiet_button(ui, "Nettoyer").clicked() {
+            *requests = targets;
+        }
+    });
+    if response.clicked() {
+        state.expanded = (!expanded).then(|| finding.id.clone());
+    }
+    if expanded {
+        draw_details(ui, finding, requests);
+    }
+}
+
+fn draw_details(ui: &mut egui::Ui, finding: &SourceFinding, requests: &mut Vec<CleanupRequest>) {
+    let help = source_help_info(&finding.id);
+    let margin = Margin {
+        left: DETAIL_INDENT,
+        right: 0,
+        top: 4,
+        bottom: 14,
+    };
+    egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+        let paragraph = |ui: &mut egui::Ui, text: &str| {
+            ui.scope(|ui| {
+                ui.set_max_width(760.0);
+                ui.add(Label::new(RichText::new(text).color(TEXT_SECONDARY)).wrap());
+            });
+        };
+        paragraph(ui, help.what_it_is);
+        paragraph(ui, help.delete_impact);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
+            ui.label(
+                RichText::new(help.safety_label)
+                    .small()
+                    .color(help.safety_color),
+            );
+            metric(ui, "Programme", &finding.program);
+            if finding.apparent_bytes != finding.allocated_bytes {
+                metric(ui, "Apparent", &format_bytes(finding.apparent_bytes));
+            }
+        });
+        if let Some(notes) = &finding.notes {
+            ui.add(Label::new(RichText::new(notes).small().color(TEXT_MUTED)).wrap());
+        }
+        ui.add_space(6.0);
+
+        for item in finding.items.iter().take(MAX_ITEMS) {
+            let columns = &COLUMNS;
+            let (row, _) = table_row(ui, ITEM_HEIGHT, columns, false, Sense::hover());
+            row.cell(ui, 0, Align::Min, |ui| {
+                let label = truncated(ui, RichText::new(&item.label).color(TEXT_SECONDARY));
+                if let Some(path) = &item.path {
+                    label.on_hover_text(path.display().to_string());
+                }
+            });
+            row.cell(ui, 2, Align::Max, |ui| {
+                ui.label(mono(format_bytes(item.allocated_bytes)).color(TEXT_SECONDARY));
+            });
+            row.cell(ui, 3, Align::Max, |ui| {
+                // Une source d'un seul élément se nettoie depuis sa propre ligne.
+                let targets = cleanup_requests(finding, item.path.as_deref());
+                if finding.items.len() > 1
+                    && targets.iter().any(|request| request.path.is_some())
+                    && quiet_button(ui, "Nettoyer").clicked()
+                {
+                    *requests = targets;
+                }
+            });
+        }
+        let hidden = finding.items.len().saturating_sub(MAX_ITEMS);
+        if hidden > 0 {
+            ui.label(
+                RichText::new(format!("et {hidden} autres"))
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+        }
+    });
+}
+
+/// Demandes qui nettoient `finding`, ou son seul élément `only`.
+///
+/// Une action système n'accepte aucun chemin ; une action sur un chemin vise chaque élément.
+fn cleanup_requests(finding: &SourceFinding, only: Option<&Path>) -> Vec<CleanupRequest> {
+    let Some(id) = finding
+        .action_id
+        .as_deref()
+        .and_then(CleanupActionId::parse)
+    else {
+        return Vec::new();
+    };
+    let request = |path: Option<PathBuf>| CleanupRequest {
+        action_id: id.as_str().to_string(),
+        path,
+        ..Default::default()
+    };
+    match id {
+        CleanupActionId::RestartProcessInfo => Vec::new(),
+        _ if !id.takes_path() => vec![request(None)],
+        _ => finding
+            .items
+            .iter()
+            .filter_map(|item| item.path.as_deref())
+            .filter(|path| only.is_none_or(|only| *path == only))
+            .filter(|path| {
+                id != CleanupActionId::Qcow2Compact
+                    || path.extension().is_some_and(|ext| ext == "qcow2")
+            })
+            .map(|path| request(Some(path.to_path_buf())))
+            .collect(),
     }
 }
 
@@ -593,5 +459,57 @@ mod tests {
                 "source {id} fell back to generic help"
             );
         }
+    }
+
+    fn finding(action: &str, paths: &[&str]) -> SourceFinding {
+        SourceFinding {
+            id: "test".into(),
+            name: "Test".into(),
+            program: "test".into(),
+            category: SourceCategory::Dev,
+            allocated_bytes: 1,
+            apparent_bytes: 1,
+            paths: Vec::new(),
+            items: paths
+                .iter()
+                .map(|path| hdg_disk_sources::SourceDetailItem {
+                    label: (*path).into(),
+                    path: Some(path.into()),
+                    allocated_bytes: 1,
+                    apparent_bytes: 1,
+                })
+                .collect(),
+            recommended_action: None,
+            action_id: Some(action.into()),
+            confidence: hdg_disk_core::Confidence::Certain,
+            requires_root: false,
+            notes: None,
+        }
+    }
+
+    #[test]
+    fn cleaning_a_source_covers_every_item_and_only_valid_targets() {
+        let paths = |action: &str, items: &[&str], only: Option<&str>| -> Vec<Option<PathBuf>> {
+            cleanup_requests(&finding(action, items), only.map(Path::new))
+                .into_iter()
+                .map(|request| request.path)
+                .collect()
+        };
+        let targets = ["/a/target", "/b/target"];
+        assert_eq!(
+            paths("cargo_clean_project", &targets, None),
+            targets.map(|path| Some(path.into()))
+        );
+        assert_eq!(
+            paths("cargo_clean_project", &targets, Some("/b/target")),
+            [Some("/b/target".into())]
+        );
+        assert_eq!(paths("journal_vacuum", &["/var/log/journal"], None), [None]);
+        assert_eq!(
+            paths("qcow2_compact", &["/vm", "/vm/a.qcow2"], None),
+            [Some("/vm/a.qcow2".into())]
+        );
+        assert!(paths("restart_process_info", &["/x"], None).is_empty());
+        assert!(paths("inconnue", &["/x"], None).is_empty());
     }
 }

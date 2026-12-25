@@ -37,7 +37,8 @@ pub const FAN_Q_OVERFLOW: u64 = 0x0000_4000;
 
 const FAN_EVENT_INFO_TYPE_DFID_NAME: u8 = 2;
 const MAX_OBSERVED_ENTRIES: usize = 200_000;
-const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+/// Chaque écriture réécrit tout l'index : l'espacer ménage le disque, et l'arrêt l'enregistre.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -99,7 +100,7 @@ pub fn apply_observed_delta(
     false
 }
 
-/// Boucle d'observation `fanotify` sobre (poll + batching toutes les 2 s).
+/// Boucle d'observation `fanotify` sobre (`poll`, index enregistré par minute).
 pub struct FanotifyWatcher {
     watch_path: PathBuf,
     event_log: Arc<Mutex<FanotifyEventLog>>,

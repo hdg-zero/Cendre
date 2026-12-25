@@ -1,9 +1,9 @@
-//! Treemap squarified interactif peint via `egui::Painter`.
+//! Treemap « squarified » interactive.
 
-use egui::{CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{CornerRadius, CursorIcon, Pos2, Rect, Sense, Vec2};
 use hdg_disk_core::{FileKind, NodeId, ScanTree, format_bytes};
 
-use crate::theme::{BG_CANVAS, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, palette_color};
+use crate::theme::{TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK, treemap_color};
 
 /// Bornes géométriques génériques pour le calcul squarified (testable sans contexte GUI).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -181,164 +181,140 @@ pub enum TreemapAction {
     GoUp,
 }
 
-/// Dessine le treemap interactif pour les enfants de `current_dir`.
+/// Au-delà, les plus petits éléments sont réunis en un seul rectangle.
+const MAX_ITEMS: usize = 120;
+/// Identifiant de ce rectangle : aucun nœud ne le porte.
+const REST: u32 = u32::MAX;
+const GAP: f32 = 2.0;
+
+/// Éléments à représenter. Leur somme est celle du dossier, pour que les surfaces soient justes.
+fn treemap_items(tree: &ScanTree, children: &[NodeId]) -> Vec<(u32, u64)> {
+    let size_of = |id: &NodeId| tree.get(*id).map_or(0, |node| node.allocated_bytes);
+    let (shown, rest) = children.split_at(children.len().min(MAX_ITEMS));
+    let mut items: Vec<(u32, u64)> = shown.iter().map(|id| (id.0, size_of(id))).collect();
+    items.push((REST, rest.iter().map(size_of).sum()));
+    items.retain(|&(_, size)| size > 0);
+    items
+}
+
+/// Dessine la treemap de `children`, contenu trié de `dir`.
 pub fn draw_treemap(
     ui: &mut egui::Ui,
     tree: &ScanTree,
-    current_dir: NodeId,
+    dir: NodeId,
+    children: &[NodeId],
     owner_names: &[String],
 ) -> TreemapAction {
-    let available = ui.available_size();
-    let size = Vec2::new(available.x.max(120.0), available.y.max(200.0));
-    let (response, painter) = ui.allocate_painter(size, Sense::click());
+    let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click());
     let rect = response.rect;
-
-    painter.rect_filled(rect, CornerRadius::same(8), BG_CANVAS);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, BORDER_SUBTLE),
-        StrokeKind::Inside,
-    );
-
-    let children = tree.sorted_children(current_dir);
-    let items: Vec<(u32, u64)> = children
-        .iter()
-        .take(120)
-        .filter_map(|&cid| {
-            let n = tree.get(cid)?;
-            (n.allocated_bytes > 0).then_some((cid.0, n.allocated_bytes))
-        })
-        .collect();
-
+    let items = treemap_items(tree, children);
     if items.is_empty() {
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "Répertoire vide",
-            egui::FontId::proportional(14.0),
+            "Dossier vide",
+            egui::FontId::proportional(13.0),
             TEXT_MUTED,
         );
-        return TreemapAction::None;
     }
 
     let bounds = RectBounds {
-        x: rect.min.x + 4.0,
-        y: rect.min.y + 4.0,
-        w: (rect.width() - 8.0).max(0.0),
-        h: (rect.height() - 8.0).max(0.0),
+        x: rect.min.x,
+        y: rect.min.y,
+        w: rect.width(),
+        h: rect.height(),
     };
-    let rects = compute_squarified_layout(&items, bounds);
-    let parent_alloc = tree
-        .get(current_dir)
-        .map(|n| n.allocated_bytes)
-        .unwrap_or(1)
-        .max(1) as f64;
-
-    let pointer_pos = ui.ctx().pointer_hover_pos();
-    let mut hovered_node: Option<NodeId> = None;
-
-    for tr in &rects {
-        if tr.bounds.w < 3.0 || tr.bounds.h < 3.0 {
+    let pointer = response.hover_pos();
+    let mut hovered = None;
+    for tile in compute_squarified_layout(&items, bounds) {
+        let RectBounds { x, y, w, h } = tile.bounds;
+        if w < GAP + 1.0 || h < GAP + 1.0 {
             continue;
         }
-        let r = Rect::from_min_size(
-            Pos2::new(tr.bounds.x + 1.5, tr.bounds.y + 1.5),
-            Vec2::new((tr.bounds.w - 3.0).max(1.0), (tr.bounds.h - 3.0).max(1.0)),
+        let area = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w - GAP, h - GAP));
+        let node = tree.get(NodeId(tile.node_id));
+        let mut fill = match node {
+            Some(node) if node.owner_id != u32::MAX => treemap_color(node.owner_id),
+            Some(_) => treemap_color(tile.node_id),
+            None => TRACK,
+        };
+        if node.is_some_and(|node| node.kind != FileKind::Directory) {
+            fill = fill.gamma_multiply(0.7);
+        }
+        if pointer.is_some_and(|pos| area.contains(pos)) {
+            fill = fill.lerp_to_gamma(TEXT_PRIMARY, 0.14);
+            hovered = Some(tile);
+        }
+        painter.rect_filled(area, CornerRadius::same(4), fill);
+        draw_tile_label(
+            &painter,
+            area,
+            &tile_name(tree, &tile, children),
+            tile.weight,
         );
-        let nid = NodeId(tr.node_id);
-        let Some(node) = tree.get(nid) else {
-            continue;
-        };
+    }
 
-        let color_seed = if node.owner_id != u32::MAX {
-            node.owner_id
+    let hovered_node =
+        hovered.and_then(|tile| Some((NodeId(tile.node_id), tree.get(NodeId(tile.node_id))?)));
+    let hovered_dir = hovered_node
+        .filter(|(_, node)| node.kind == FileKind::Directory)
+        .map(|(id, _)| id);
+    let clicked = response.clicked();
+    let secondary_clicked = response.secondary_clicked();
+    if let Some((id, node)) = hovered_node {
+        let total = tree.get(dir).map_or(1, |n| n.allocated_bytes).max(1);
+        let share = node.allocated_bytes as f64 / total as f64 * 100.0;
+        let owner = owner_names
+            .get(node.owner_id as usize)
+            .map_or("Orphelin", String::as_str);
+        let cursor = if hovered_dir.is_some() {
+            CursorIcon::PointingHand
         } else {
-            tr.node_id
+            CursorIcon::Default
         };
-        let mut fill = palette_color(color_seed);
-        if node.kind != FileKind::Directory {
-            fill = fill.gamma_multiply(0.68);
-        }
-
-        let is_hovered = pointer_pos.is_some_and(|p| r.contains(p));
-        if is_hovered {
-            hovered_node = Some(nid);
-            fill = fill.gamma_multiply(1.22);
-        }
-
-        let radius = CornerRadius::same(5);
-        painter.rect_filled(r, radius, fill);
-        painter.rect_stroke(
-            r,
-            radius,
-            Stroke::new(
-                if is_hovered { 1.5 } else { 0.8 },
-                if is_hovered {
-                    TEXT_PRIMARY
-                } else {
-                    BG_CANVAS.gamma_multiply(0.9)
-                },
-            ),
-            StrokeKind::Inside,
-        );
-
-        if r.width() > 54.0 && r.height() > 26.0 {
-            let name = tree.node_name(nid);
-            let label = if r.height() > 44.0 {
-                format!("{name}\n{}", format_bytes(node.allocated_bytes))
-            } else {
-                name
-            };
-            let clipped = painter.with_clip_rect(r.shrink(5.0));
-            clipped.text(
-                r.min + Vec2::new(6.0, 5.0),
-                egui::Align2::LEFT_TOP,
-                label,
-                egui::FontId::proportional(11.5),
-                TEXT_PRIMARY,
-            );
-        }
+        response
+            .on_hover_cursor(cursor)
+            .on_hover_text_at_pointer(format!(
+                "{}\n{} ({share:.1} %)\n{owner}",
+                tree.node_name(id),
+                format_bytes(node.allocated_bytes),
+            ));
     }
 
-    if let Some(nid) = hovered_node
-        && let Some(node) = tree.get(nid)
-    {
-        let owner = if node.owner_id == u32::MAX {
-            "Orphelin"
-        } else {
-            owner_names
-                .get(node.owner_id as usize)
-                .map(String::as_str)
-                .unwrap_or("Orphelin")
-        };
-        let pct = node.allocated_bytes as f64 / parent_alloc * 100.0;
-        let resp = if node.kind == FileKind::Directory {
-            response.clone().on_hover_cursor(CursorIcon::PointingHand)
-        } else {
-            response.clone()
-        };
-        resp.on_hover_text(format!(
-            "{}\nAlloué : {} ({:.1}%)\nApparent : {}\nPropriétaire : {}",
-            tree.node_name(nid),
-            format_bytes(node.allocated_bytes),
-            pct,
-            format_bytes(node.apparent_bytes),
-            owner
-        ));
+    match hovered_dir {
+        Some(id) if clicked => TreemapAction::EnterDir(id),
+        _ if secondary_clicked => TreemapAction::GoUp,
+        _ => TreemapAction::None,
     }
+}
 
-    if response.clicked()
-        && let Some(nid) = hovered_node
-        && tree.get(nid).is_some_and(|n| n.kind == FileKind::Directory)
-    {
-        return TreemapAction::EnterDir(nid);
+fn tile_name(tree: &ScanTree, tile: &TreemapRect, children: &[NodeId]) -> String {
+    if tile.node_id == REST {
+        format!("{} autres", children.len() - MAX_ITEMS)
+    } else {
+        tree.node_name(NodeId(tile.node_id))
     }
-    if response.secondary_clicked() {
-        return TreemapAction::GoUp;
-    }
+}
 
-    TreemapAction::None
+/// Nom, puis taille si elle tient. Un nom trop long est coupé par le bord du rectangle.
+fn draw_tile_label(painter: &egui::Painter, area: Rect, name: &str, size: u64) {
+    const LINE_HEIGHT: f32 = 15.0;
+    let text_area = area.shrink2(Vec2::new(8.0, 6.0));
+    if text_area.width() < 38.0 || text_area.height() < LINE_HEIGHT {
+        return;
+    }
+    let layout =
+        |text: String, color| painter.layout_no_wrap(text, egui::FontId::proportional(11.5), color);
+    let name = layout(name.to_owned(), TEXT_PRIMARY);
+    let size = layout(format_bytes(size), TEXT_SECONDARY);
+    let has_size = text_area.height() >= 2.0 * LINE_HEIGHT && size.size().x <= text_area.width();
+
+    let painter = painter.with_clip_rect(area.shrink(4.0));
+    painter.galley(text_area.min, name, TEXT_PRIMARY);
+    if has_size {
+        let position = text_area.min + Vec2::new(0.0, LINE_HEIGHT);
+        painter.galley(position, size, TEXT_SECONDARY);
+    }
 }
 
 #[cfg(test)]
@@ -366,5 +342,19 @@ mod tests {
         }
 
         assert!(compute_squarified_layout(&[], bounds).is_empty());
+    }
+
+    #[test]
+    fn small_items_are_merged_without_losing_their_size() {
+        let mut tree = ScanTree::new("/r".into());
+        let root = tree.add_root(0, 0, 0);
+        for i in 0..200u64 {
+            tree.add_child(root, i.to_string().as_bytes(), FileKind::File, i, i, 0);
+        }
+        let children = tree.sorted_children(root);
+        let items = treemap_items(&tree, &children);
+        assert_eq!(items.len(), MAX_ITEMS + 1);
+        assert_eq!(items.iter().map(|(_, size)| size).sum::<u64>(), 199 * 100);
+        assert_eq!(items[MAX_ITEMS].0, REST);
     }
 }

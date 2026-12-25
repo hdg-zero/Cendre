@@ -7,6 +7,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Messages en anglais, donc analysables, sans perdre les noms de fichiers en UTF-8.
+pub(crate) const PARSABLE_LOCALE: &str = "C.UTF-8";
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Sortie d'une commande externe terminée.
@@ -48,7 +50,7 @@ pub trait CommandRunner: Send + Sync {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, CommandError>;
 }
 
-/// Exécution réelle, en locale `C` pour que la sortie reste analysable.
+/// Exécution réelle, en locale neutre pour que la sortie reste analysable.
 #[derive(Debug, Clone, Copy)]
 pub struct SystemCommandRunner {
     timeout: Duration,
@@ -70,7 +72,7 @@ impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, CommandError> {
         let mut child = Command::new(program)
             .args(args)
-            .env("LC_ALL", "C")
+            .env("LC_ALL", PARSABLE_LOCALE)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -12,7 +12,8 @@ StateDirectoryMode=0755
 PrivateTmp=true
 ProtectHome=read-only
 ProtectKernelTunables=true
-ProtectKernelModules=true
+# Pas de ProtectKernelModules : il masque /usr/lib/modules, dont `pacman -Rns` et ses hooks
+# (mkinitcpio, dkms) ont besoin.
 ProtectControlGroups=true
 LockPersonality=true
 RestrictRealtime=true

@@ -7,9 +7,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use egui::{
-    Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, UiBuilder, Vec2,
-};
+use egui::{Align, Color32, RichText, Sense};
 use hdg_disk_core::format_bytes;
 use hdg_disk_volumes::{
     Client, Drive, Health, HealthStatus, StorageState, Usage, Volume, VolumeContent, watch,
@@ -18,15 +16,15 @@ use zeroize::Zeroizing;
 
 use crate::icons::{Icon, paint_icon};
 use crate::theme::{
-    ACCENT, BORDER_SUBTLE, DANGER_RED, OK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    WARN_YELLOW,
+    ACCENT, DANGER_RED, OK_GREEN, SURFACE_RAISED, TEXT_MUTED, TEXT_SECONDARY, WARN_YELLOW,
 };
 use crate::widgets::{
-    ColSpec, card_frame, empty_state_card, pill_badge, primary_button, secondary_button,
-    secondary_icon_button, table_columns_rects, usage_bar,
+    ColSpec, banner, empty_state, icon_button, metric, mono, page_header, primary_button,
+    quiet_button, secondary_button, section_title, split_row, status_dot, surface, table_row,
+    truncated, usage_bar,
 };
 
-const ROW_HEIGHT: f32 = 46.0;
+const ROW_HEIGHT: f32 = 44.0;
 const INDENT: f32 = 22.0;
 /// Seuils à partir desquels l'occupation change de couleur.
 const USAGE_WARNING: f32 = 0.85;
@@ -248,29 +246,17 @@ pub fn draw_volumes_view(ui: &mut egui::Ui, state: &mut VolumesViewState) -> Opt
         state.start_watching(&ctx);
     }
 
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(
-            RichText::new("Volumes et santé des disques")
-                .size(20.0)
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
-        ui.label(
-            RichText::new("Monter, déverrouiller et retirer un disque, suivi en temps réel")
-                .small()
-                .color(TEXT_SECONDARY),
-        );
-    });
-    ui.add_space(10.0);
+    page_header(ui, "Volumes", |_| {});
     draw_outcome(ui, state);
 
     if let Some(err) = state.error.clone() {
-        empty_state_card(ui, Icon::Warning, "Disques inaccessibles", &err);
-        ui.add_space(8.0);
-        if primary_button(ui, "Réessayer").clicked() {
-            state.error = None;
-        }
+        empty_state(ui, Icon::Warning, "Disques inaccessibles", &err);
+        ui.vertical_centered(|ui| {
+            ui.add_space(8.0);
+            if primary_button(ui, "Réessayer").clicked() {
+                state.error = None;
+            }
+        });
         return None;
     }
     let Some(storage) = state.storage.take() else {
@@ -280,7 +266,7 @@ pub fn draw_volumes_view(ui: &mut egui::Ui, state: &mut VolumesViewState) -> Opt
 
     let mut request = None;
     if storage.drives.is_empty() && storage.other_volumes.is_empty() {
-        empty_state_card(
+        empty_state(
             ui,
             Icon::Drive,
             "Aucun disque",
@@ -293,12 +279,12 @@ pub fn draw_volumes_view(ui: &mut egui::Ui, state: &mut VolumesViewState) -> Opt
             let enabled = state.running.is_none();
             for drive in &storage.drives {
                 draw_drive(ui, drive, enabled, &mut state.unlock, &mut request);
-                ui.add_space(8.0);
+                ui.add_space(6.0);
             }
             if !storage.other_volumes.is_empty() {
-                card_frame().show(ui, |ui| {
+                surface().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Autres volumes").strong().color(TEXT_PRIMARY));
+                    section_title(ui, "Autres volumes");
                     for volume in &storage.other_volumes {
                         draw_volume(ui, volume, 0, enabled, &mut state.unlock, &mut request);
                     }
@@ -310,28 +296,25 @@ pub fn draw_volumes_view(ui: &mut egui::Ui, state: &mut VolumesViewState) -> Opt
 }
 
 /// Opération en cours ou résultat de la dernière.
-fn draw_outcome(ui: &mut egui::Ui, state: &VolumesViewState) {
-    let (text, color) = match (&state.running, &state.outcome) {
-        (Some(label), _) => (label, ACCENT),
-        (None, Some(Ok(message))) => (message, OK_GREEN),
-        (None, Some(Err(message))) => (message, DANGER_RED),
-        (None, None) => return,
-    };
-    Frame::new()
-        .fill(color.gamma_multiply(0.12))
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.45)))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                if state.running.is_some() {
-                    ui.add(egui::Spinner::new().size(14.0));
-                }
-                ui.colored_label(color, text);
-            });
+fn draw_outcome(ui: &mut egui::Ui, state: &mut VolumesViewState) {
+    if let Some(label) = &state.running {
+        banner(ui, ACCENT, label, |ui| {
+            ui.add(egui::Spinner::new().size(14.0));
         });
-    ui.add_space(10.0);
+        return;
+    }
+    let (text, color) = match &state.outcome {
+        Some(Ok(message)) => (message, OK_GREEN),
+        Some(Err(message)) => (message, DANGER_RED),
+        None => return,
+    };
+    let mut closed = false;
+    banner(ui, color, text, |ui| {
+        closed = icon_button(ui, Icon::Close, "Fermer").clicked();
+    });
+    if closed {
+        state.outcome = None;
+    }
 }
 
 fn draw_drive(
@@ -341,49 +324,34 @@ fn draw_drive(
     unlock: &mut Option<UnlockPrompt>,
     request: &mut Option<Request>,
 ) {
-    card_frame().show(ui, |ui| {
+    surface().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            paint_icon(ui, Icon::Drive, 20.0, ACCENT);
-            ui.label(
-                RichText::new(&drive.name)
-                    .size(15.0)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-            pill_badge(ui, drive.kind.label_fr(), TEXT_SECONDARY);
+        let title = |ui: &mut egui::Ui| {
+            ui.label(RichText::new(&drive.name).size(15.0).strong());
             let size = if drive.media_available {
                 format_bytes(drive.size)
             } else {
                 "vide".into()
             };
-            ui.label(RichText::new(size).color(TEXT_SECONDARY));
+            let mut details = format!("{}  {size}", drive.kind.label_fr());
             if let Some(device) = &drive.device {
-                ui.label(
-                    RichText::new(device.display().to_string())
-                        .monospace()
-                        .small()
-                        .color(TEXT_MUTED),
-                );
+                details = format!("{details}  {}", device.display());
             }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled_ui(enabled, |ui| {
-                    if drive.can_eject()
-                        && secondary_icon_button(ui, Icon::Eject, "Éjecter").clicked()
-                    {
-                        *request = Some(Request::Eject(drive.clone()));
-                    }
-                    if drive.smart
-                        && secondary_button(ui, "Relire la santé")
-                            .on_hover_text("Lit les données SMART, quitte à réveiller le disque")
-                            .clicked()
-                    {
-                        *request = Some(Request::RefreshHealth(drive.clone()));
-                    }
-                });
-                if let Some(health) = &drive.health {
-                    pill_badge(ui, health.status.label_fr(), health_color(health.status));
+            ui.label(RichText::new(details).small().color(TEXT_MUTED));
+        };
+        split_row(ui, 28.0, title, |ui| {
+            // Aligné sur les boutons des lignes de volumes.
+            ui.add_space(8.0);
+            ui.add_enabled_ui(enabled, |ui| {
+                if drive.can_eject() && secondary_button(ui, "Éjecter").clicked() {
+                    *request = Some(Request::Eject(drive.clone()));
+                }
+                if drive.smart
+                    && quiet_button(ui, "Relire la santé")
+                        .on_hover_text("Lit les données SMART, quitte à réveiller le disque")
+                        .clicked()
+                {
+                    *request = Some(Request::RefreshHealth(drive.clone()));
                 }
             });
         });
@@ -391,6 +359,7 @@ fn draw_drive(
         if let Some(health) = &drive.health {
             draw_health(ui, health);
         }
+        ui.add_space(6.0);
         for volume in &drive.volumes {
             draw_volume(ui, volume, 0, enabled, unlock, request);
         }
@@ -414,27 +383,20 @@ fn draw_health(ui: &mut egui::Ui, health: &Health) {
             "Arrêts brutaux",
             health.unsafe_shutdowns.map(|n| n.to_string()),
         ),
-        (
-            "Secteurs défectueux",
-            health.bad_sectors.map(|n| n.to_string()),
-        ),
     ];
-    ui.add_space(4.0);
+    let color = health_color(health.status);
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
+        status_dot(ui, color);
+        ui.label(RichText::new(health.status.label_fr()).small().color(color));
+        ui.spacing_mut().item_spacing.x = 16.0;
         for (label, value) in metrics {
-            let Some(value) = value else { continue };
-            ui.label(RichText::new(label).small().color(TEXT_MUTED));
-            ui.label(RichText::new(value).small().strong().color(TEXT_SECONDARY));
-            ui.add_space(10.0);
+            if let Some(value) = value {
+                metric(ui, label, &value);
+            }
         }
     });
     for warning in &health.warnings {
-        ui.horizontal(|ui| {
-            let color = health_color(health.status);
-            paint_icon(ui, Icon::Warning, 14.0, color);
-            ui.label(RichText::new(warning).small().color(color));
-        });
+        ui.label(RichText::new(warning).small().color(color));
     }
 }
 
@@ -452,53 +414,26 @@ fn draw_volume(
         ColSpec::Flex(110.0),
         ColSpec::Fixed(200.0),
     ];
-    ui.add_space(6.0);
-    let (row, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), ROW_HEIGHT),
-        egui::Sense::hover(),
-    );
-    ui.painter()
-        .hline(row.x_range(), row.min.y, Stroke::new(1.0, BORDER_SUBTLE));
-    let mut inner = row;
-    inner.min.x += INDENT * f32::from(depth);
-    let columns = table_columns_rects(inner, &COLUMNS, 12.0);
-    let mut cell = |index: usize, layout: Layout, add: &mut dyn FnMut(&mut egui::Ui)| {
-        let mut child = ui.new_child(UiBuilder::new().max_rect(columns[index]).layout(layout));
-        child.set_clip_rect(columns[index].intersect(ui.clip_rect()));
-        add(&mut child);
-    };
-    let left = Layout::left_to_right(Align::Center);
-
-    cell(0, left, &mut |ui| {
+    let (row, _) = table_row(ui, ROW_HEIGHT, &COLUMNS, false, Sense::hover());
+    row.cell(ui, 0, Align::Min, |ui| {
+        ui.add_space(INDENT * f32::from(depth));
         let (icon, color) = match &volume.content {
             VolumeContent::Encrypted { unlocked: None } => (Icon::Lock, WARN_YELLOW),
             VolumeContent::Encrypted { .. } => (Icon::Lock, OK_GREEN),
-            _ => (Icon::Folder, TEXT_SECONDARY),
+            _ => (Icon::Drive, TEXT_MUTED),
         };
-        paint_icon(ui, icon, 16.0, color);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.add_space(6.0);
-            ui.add(
-                egui::Label::new(RichText::new(volume_title(volume)).color(TEXT_PRIMARY))
-                    .truncate(),
-            );
-            let mut details = volume.device.display().to_string();
-            if let Some(format) = &volume.format {
-                details = format!("{details}  {format}");
-            }
-            ui.add(
-                egui::Label::new(
-                    RichText::new(details)
-                        .monospace()
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                )
-                .truncate(),
-            );
+        paint_icon(ui, icon, 15.0, color);
+        two_lines(ui, |ui| {
+            truncated(ui, RichText::new(volume_title(volume)));
+            let device = volume.device.display();
+            let details = match &volume.format {
+                Some(format) => format!("{device}  {format}"),
+                None => device.to_string(),
+            };
+            truncated(ui, mono(details).size(11.0).color(TEXT_MUTED));
         });
     });
-    cell(1, left, &mut |ui| match &volume.content {
+    row.cell(ui, 1, Align::Min, |ui| match &volume.content {
         VolumeContent::Filesystem {
             usage: Some(usage), ..
         } => draw_usage(ui, *usage),
@@ -506,12 +441,11 @@ fn draw_volume(
             ui.label(RichText::new(format_bytes(volume.size)).color(TEXT_SECONDARY));
         }
     });
-    cell(2, left, &mut |ui| {
+    row.cell(ui, 2, Align::Min, |ui| {
         let text = volume_status(volume);
-        ui.add(egui::Label::new(RichText::new(&text).small().color(TEXT_SECONDARY)).truncate())
-            .on_hover_text(text);
+        truncated(ui, RichText::new(&text).small().color(TEXT_SECONDARY)).on_hover_text(text);
     });
-    cell(3, Layout::right_to_left(Align::Center), &mut |ui| {
+    row.cell(ui, 3, Align::Max, |ui| {
         ui.add_enabled_ui(enabled, |ui| draw_actions(ui, volume, request));
     });
 
@@ -528,25 +462,31 @@ fn draw_volume(
     }
 }
 
+/// Deux lignes serrées, centrées dans la hauteur d'une ligne de tableau.
+fn two_lines(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.add_space(5.0);
+        add(ui);
+    });
+}
+
 fn draw_usage(ui: &mut egui::Ui, usage: Usage) {
     let color = match usage.ratio() {
         USAGE_CRITICAL.. => DANGER_RED,
         USAGE_WARNING.. => WARN_YELLOW,
         _ => ACCENT,
     };
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        ui.add_space(9.0);
-        ui.label(
-            RichText::new(format!(
-                "{} sur {}",
-                format_bytes(usage.used),
-                format_bytes(usage.total)
-            ))
-            .small()
-            .color(TEXT_SECONDARY),
+    two_lines(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.add_space(1.0);
+        let text = format!(
+            "{} sur {}",
+            format_bytes(usage.used),
+            format_bytes(usage.total)
         );
-        usage_bar(ui, usage.ratio(), 170.0, 5.0, color);
+        ui.label(RichText::new(text).small().color(TEXT_SECONDARY));
+        usage_bar(ui, usage.ratio(), 170.0, color);
     });
 }
 
@@ -554,7 +494,7 @@ fn draw_actions(ui: &mut egui::Ui, volume: &Volume, request: &mut Option<Request
     match &volume.content {
         VolumeContent::Filesystem { mount_points, .. } => {
             let Some(mount_point) = mount_points.first() else {
-                if primary_button(ui, "Monter").clicked() {
+                if secondary_button(ui, "Monter").clicked() {
                     *request = Some(Request::Mount(volume.clone()));
                 }
                 return;
@@ -562,15 +502,15 @@ fn draw_actions(ui: &mut egui::Ui, volume: &Volume, request: &mut Option<Request
             if volume.is_critical() {
                 ui.label(RichText::new("Système").small().color(TEXT_MUTED))
                     .on_hover_text("Nécessaire au système : ne peut pas être démonté ici");
-            } else if secondary_button(ui, "Démonter").clicked() {
+            } else if quiet_button(ui, "Démonter").clicked() {
                 *request = Some(Request::Unmount(volume.clone()));
             }
-            if secondary_button(ui, "Analyser").clicked() {
+            if quiet_button(ui, "Analyser").clicked() {
                 *request = Some(Request::Scan(mount_point.clone()));
             }
         }
         VolumeContent::Encrypted { unlocked: None } => {
-            if primary_button(ui, "Déverrouiller").clicked() {
+            if secondary_button(ui, "Déverrouiller").clicked() {
                 *request = Some(Request::AskPassphrase(volume.clone()));
             }
         }
@@ -578,7 +518,7 @@ fn draw_actions(ui: &mut egui::Ui, volume: &Volume, request: &mut Option<Request
             unlocked: Some(content),
         } => {
             if !content.with_contents().any(Volume::is_critical)
-                && secondary_button(ui, "Verrouiller").clicked()
+                && quiet_button(ui, "Verrouiller").clicked()
             {
                 *request = Some(Request::Lock(volume.clone()));
             }
@@ -589,16 +529,14 @@ fn draw_actions(ui: &mut egui::Ui, volume: &Volume, request: &mut Option<Request
 
 fn draw_unlock_prompt(ui: &mut egui::Ui, prompt: &mut UnlockPrompt, request: &mut Option<Request>) {
     ui.horizontal(|ui| {
-        ui.add_space(INDENT);
-        ui.label(
-            RichText::new("Phrase secrète")
-                .small()
-                .color(TEXT_SECONDARY),
-        );
+        ui.add_space(INDENT + 8.0);
         let field = ui.add(
             egui::TextEdit::singleline(&mut *prompt.passphrase)
                 .id(passphrase_id())
                 .password(true)
+                .hint_text("Phrase secrète")
+                .background_color(SURFACE_RAISED)
+                .margin(egui::Margin::symmetric(8, 6))
                 .desired_width(240.0),
         );
         if std::mem::take(&mut prompt.focus) {
@@ -611,9 +549,7 @@ fn draw_unlock_prompt(ui: &mut egui::Ui, prompt: &mut UnlockPrompt, request: &mu
             let passphrase = std::mem::take(&mut prompt.passphrase);
             *request = Some(Request::Unlock(prompt.volume.clone(), passphrase));
         }
-        if secondary_button(ui, "Annuler").clicked()
-            || ui.input(|i| i.key_pressed(egui::Key::Escape))
-        {
+        if quiet_button(ui, "Annuler").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             *request = Some(Request::CancelUnlock);
         }
     });

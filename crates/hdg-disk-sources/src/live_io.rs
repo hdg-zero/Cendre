@@ -171,20 +171,17 @@ fn collect_cgroup_io(root: &Path, dir: &Path, out: &mut HashMap<String, (u64, u6
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut has_leaf_children = false;
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            has_leaf_children = true;
-            subdirs.push(p);
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            subdirs.push(entry.path());
         }
     }
 
     // On privilégie les feuilles (`app-*.scope`, `*.service`) pour éviter de sommer les slices parents.
     if dir != root
         && let Some(name) = dir.file_name().and_then(|n| n.to_str())
-        && (name.ends_with(".scope") || (name.ends_with(".service") && !has_leaf_children))
+        && (name.ends_with(".scope") || (name.ends_with(".service") && subdirs.is_empty()))
         && let Ok(stat_str) = fs::read_to_string(dir.join("io.stat"))
         && let Ok(rel) = dir.strip_prefix(root)
     {
@@ -236,27 +233,31 @@ pub fn parse_proc_io(content: &str) -> (u64, u64) {
     (read_bytes, write_bytes)
 }
 
-/// Extrait un nom d'application lisible d'un cgroup systemd/uwsm.
+/// Extrait un nom d'application lisible d'un cgroup systemd ou uwsm.
 ///
-/// Exemple : `"user.slice/.../app-hyprland-firefox-1234.scope"` -> `"firefox"`.
+/// `user.slice/…/app-hyprland-firefox-1234.scope` et `app-Hyprland-firefox@1a2b.service` donnent
+/// `firefox`.
 pub fn normalize_cgroup_app_name(rel_path: &str) -> String {
     let leaf = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    if let Some(stripped) = leaf.strip_suffix(".scope") {
-        let base = stripped.strip_prefix("app-").unwrap_or(stripped);
-        let parts: Vec<&str> = base.split('-').collect();
-        if parts.len() >= 2
-            && parts
-                .last()
-                .is_some_and(|p| p.chars().all(|c| c.is_ascii_digit()))
-        {
-            let candidate = parts[parts.len() - 2];
-            if !candidate.is_empty() {
-                return candidate.to_string();
-            }
-        }
-        return base.to_string();
-    }
-    leaf.strip_suffix(".service").unwrap_or(leaf).to_string()
+    let unit = leaf
+        .strip_suffix(".scope")
+        .or_else(|| leaf.strip_suffix(".service"))
+        .unwrap_or(leaf);
+    let Some(app) = unit.strip_prefix("app-") else {
+        return unescape_unit(unit);
+    };
+    let app = app.split('@').next().unwrap_or(app);
+    let is_id = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+    let name = app
+        .rsplit('-')
+        .find(|part| !part.is_empty() && !is_id(part))
+        .unwrap_or(app);
+    unescape_unit(name)
+}
+
+/// systemd écrit `\x2d` un tiret qui n'est pas un séparateur.
+fn unescape_unit(name: &str) -> String {
+    name.replace("\\x2d", "-")
 }
 
 #[cfg(test)]
@@ -278,10 +279,17 @@ mod tests {
             ),
             "firefox"
         );
-        assert_eq!(
-            normalize_cgroup_app_name("system.slice/docker.service"),
-            "docker"
-        );
+        for (cgroup, name) in [
+            ("system.slice/docker.service", "docker"),
+            ("app.slice/app-Hyprland-kitty@1a2b3c.service", "kitty"),
+            (
+                "app.slice/app-gnome-visual\\x2dstudio-77.scope",
+                "visual-studio",
+            ),
+            ("session-2.scope", "session-2"),
+        ] {
+            assert_eq!(normalize_cgroup_app_name(cgroup), name);
+        }
     }
 
     #[test]

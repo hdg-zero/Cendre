@@ -16,7 +16,7 @@ const MAGIC: &[u8; 4] = b"HDGD";
 /// Versions de format, indépendantes par type de fichier : incrémenter celle dont la structure change.
 const SNAPSHOT_VERSION: u32 = 1;
 const ATTRIBUTION_VERSION: u32 = 1;
-const PACMAN_CACHE_VERSION: u32 = 1;
+const PACMAN_CACHE_VERSION: u32 = 2;
 const OBSERVED_VERSION: u32 = 1;
 
 /// Lisible par tous : état système partagé sans donnée personnelle.
@@ -179,7 +179,7 @@ mod tests {
         assert!(load_snapshot(&bad_magic).is_err());
 
         let bad_ver = tmp.path().join("bad_ver.zst");
-        let mut bytes = Vec::from(&b"CNDR"[..]);
+        let mut bytes = MAGIC.to_vec();
         bytes.extend_from_slice(&99u32.to_le_bytes());
         bytes.extend_from_slice(b"payload");
         fs::write(&bad_ver, bytes).unwrap();

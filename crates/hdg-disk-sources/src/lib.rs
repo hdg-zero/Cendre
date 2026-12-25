@@ -9,7 +9,7 @@ pub mod markers;
 pub mod pacman;
 pub mod xdg;
 
-pub use attribution::{AttributionReport, OwnerLayer, ProgramUsage, attribute_tree};
+pub use attribution::{AttributionReport, OwnerLayer, ProgramUsage, analyze_tree, attribute_tree};
 pub use cleanup::{
     ActionLog, ActionLogEntry, CleanupActionId, CleanupActionSpec, CleanupRequest, DryRunResult,
     ExecutionResult, SafetyLevel, execute_action, is_process_running, is_protected_path,
@@ -26,4 +26,4 @@ pub use live_io::{
 };
 pub use markers::{ProjectMarker, detect_project_marker};
 pub use pacman::{PackageInfo, PacmanDb};
-pub use xdg::{AliasTable, DesktopEntry, XdgResolution, XdgResolver};
+pub use xdg::{AliasTable, XdgResolution, XdgResolver, save_user_alias, user_alias_path};

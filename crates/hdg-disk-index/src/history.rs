@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -76,6 +77,8 @@ impl HistoryStore {
         }
         let db = Database::create(path)
             .with_context(|| format!("ouverture base redb {}", path.display()))?;
+        // La base liste des chemins personnels, comme les instantanés.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         if db.begin_read()?.open_table(OWNER_HISTORY_TABLE).is_err() {
             init_schema(&db)?;
         }
@@ -499,7 +502,7 @@ mod tests {
         assert_eq!(diffs[0].delta_allocated, 50);
 
         let series = store.top_owners_timeseries(None, 6).unwrap();
-        assert_eq!(series[0].0, "firefox (1. Paquet pacman)");
+        assert_eq!(series[0].0, "firefox (Paquet pacman)");
         assert_eq!(series[1].1, [(1000, 100), (2000, 150)]);
     }
 

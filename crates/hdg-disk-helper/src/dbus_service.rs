@@ -1,5 +1,6 @@
 //! Interface D-Bus fermée `io.github.hdg_zero.Disk` (actions système whitelistées uniquement, sans chemin libre).
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use hdg_disk_index::{IndexPaths, load_observed_creators_file, visible_creators};
@@ -151,6 +152,15 @@ impl DiskHelperService {
     }
 }
 
+/// Exécute un travail long hors des fils qui servent le bus : les autres appels restent servis.
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> zbus::fdo::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| zbus::fdo::Error::Failed(format!("action interrompue : {e}")))
+}
+
 #[zbus::interface(name = "io.github.hdg_zero.Disk")]
 impl DiskHelperService {
     async fn ping(&self) -> String {
@@ -174,7 +184,10 @@ impl DiskHelperService {
     ) -> zbus::fdo::Result<String> {
         self.ensure_authorized(conn, &header, ACTION_READ_ROOT)
             .await?;
-        Self::simulate_whitelisted(action_id, params_json).map_err(zbus::fdo::Error::InvalidArgs)
+        let (action_id, params_json) = (action_id.to_owned(), params_json.to_owned());
+        run_blocking(move || Self::simulate_whitelisted(&action_id, &params_json))
+            .await?
+            .map_err(zbus::fdo::Error::InvalidArgs)
     }
 
     async fn execute_action(
@@ -186,7 +199,10 @@ impl DiskHelperService {
     ) -> zbus::fdo::Result<String> {
         self.ensure_authorized(conn, &header, ACTION_CLEANUP)
             .await?;
-        Self::execute_whitelisted(action_id, params_json).map_err(zbus::fdo::Error::Failed)
+        let (action_id, params_json) = (action_id.to_owned(), params_json.to_owned());
+        run_blocking(move || Self::execute_whitelisted(&action_id, &params_json))
+            .await?
+            .map_err(zbus::fdo::Error::Failed)
     }
 
     async fn get_root_source_stats(
@@ -196,11 +212,14 @@ impl DiskHelperService {
     ) -> zbus::fdo::Result<String> {
         self.ensure_authorized(conn, &header, ACTION_READ_ROOT)
             .await?;
-        let pacman = PacmanDb::load_default();
-        let runner = SystemCommandRunner::default();
-        let ctx = DetectorContext::system(std::path::PathBuf::from("/"), &pacman, None, &runner);
-        let findings = run_all_detectors(&ctx);
-        serde_json::to_string(&findings).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+        run_blocking(|| {
+            let pacman = PacmanDb::load_default();
+            let runner = SystemCommandRunner::default();
+            let ctx = DetectorContext::system(PathBuf::from("/"), &pacman, None, &runner);
+            serde_json::to_string(&run_all_detectors(&ctx))
+        })
+        .await?
+        .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
 
     async fn get_recent_fanotify_events(
@@ -235,10 +254,12 @@ impl DiskHelperService {
         if !path.exists() {
             return Ok("{}".into());
         }
-        let creators = load_observed_creators_file(&path)
-            .map_err(|e| zbus::fdo::Error::Failed(format!("{e:#}")))?;
-        serde_json::to_string(&visible_creators(creators, uid))
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+        run_blocking(move || {
+            let creators = load_observed_creators_file(&path)?;
+            anyhow::Ok(serde_json::to_string(&visible_creators(creators, uid))?)
+        })
+        .await?
+        .map_err(|e| zbus::fdo::Error::Failed(format!("{e:#}")))
     }
 
     async fn fanotify_status(&self) -> (bool, u64) {

@@ -78,18 +78,21 @@ async fn main() -> Result<()> {
     }));
     let stop_flag = Arc::new(AtomicBool::new(false));
 
-    if args.fanotify_daemon {
+    let watcher_thread = args.fanotify_daemon.then(|| {
         let watcher = FanotifyWatcher::new(
             args.watch_path.clone(),
             Arc::clone(&fanotify_log),
             Arc::clone(&stop_flag),
         );
+        let log = Arc::clone(&fanotify_log);
         std::thread::spawn(move || {
             if let Err(err) = watcher.run() {
-                tracing::error!("fanotify arrêté : {err}");
+                tracing::error!("fanotify arrêté : {err:#}");
             }
-        });
-    }
+            // L'état rendu aux clients suit la surveillance réelle, pas la configuration.
+            log.lock().expect("fanotify log mutex").enabled = false;
+        })
+    });
 
     let enforce_polkit = !args.session && args.system;
     let service = DiskHelperService::new(enforce_polkit, fanotify_log);
@@ -115,6 +118,10 @@ async fn main() -> Result<()> {
 
     wait_for_shutdown_signal().await?;
     stop_flag.store(true, Ordering::Relaxed);
+    if let Some(watcher) = watcher_thread {
+        // Laisse au démon le temps d'enregistrer les derniers créateurs observés.
+        let _ = tokio::task::spawn_blocking(move || watcher.join()).await;
+    }
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! Détecteurs système : journald, coredump, snapshots btrfs (qgroups), fichiers ouverts supprimés.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 
@@ -157,48 +157,73 @@ impl SourceDetector for SystemdCoredumpDetector {
 /// 12. Snapshots btrfs (`/.snapshots`, `/timeshift-btrfs`), mesurés via qgroups exclusifs.
 pub struct BtrfsSnapshotsDetector;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QgroupEntry {
-    pub qgroupid: String,
-    pub referenced: u64,
-    pub exclusive: u64,
-    pub path: Option<String>,
+/// Tailles d'un sous-volume, lues dans son qgroup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SubvolumeSize {
+    referenced: u64,
+    exclusive: u64,
 }
 
-/// Parse la sortie de `btrfs qgroup show --raw -p <path>` ou `btrfs qgroup show --raw <path>`.
-pub fn parse_btrfs_qgroup_show(output: &str) -> Vec<QgroupEntry> {
-    let mut entries = Vec::new();
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("qgroupid")
-            || trimmed.starts_with("Qgroupid")
-            || trimmed.starts_with("---")
-        {
-            continue;
-        }
-        let cols: Vec<&str> = trimmed.split_whitespace().collect();
-        if cols.len() < 3 || !cols[0].contains('/') {
-            continue;
-        }
-        let Ok(referenced) = cols[1].parse::<u64>() else {
-            continue;
-        };
-        let Ok(exclusive) = cols[2].parse::<u64>() else {
-            continue;
-        };
-        let path = cols
-            .get(3)
-            .filter(|s| s.starts_with('/'))
-            .map(|s| (*s).to_string());
-        entries.push(QgroupEntry {
-            qgroupid: cols[0].to_string(),
-            referenced,
-            exclusive,
-            path,
-        });
-    }
-    entries
+/// Parse `btrfs qgroup show --raw` : taille par identifiant de sous-volume (qgroups `0/<id>`).
+fn parse_qgroups(output: &str) -> HashMap<u64, SubvolumeSize> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace();
+            let id = columns.next()?.strip_prefix("0/")?.parse().ok()?;
+            let referenced = columns.next()?.parse().ok()?;
+            let exclusive = columns.next()?.parse().ok()?;
+            Some((
+                id,
+                SubvolumeSize {
+                    referenced,
+                    exclusive,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Parse `btrfs subvolume list -s` : identifiant et chemin de chaque instantané.
+fn parse_snapshots(output: &str) -> Vec<(u64, String)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let id = line.strip_prefix("ID ")?.split_whitespace().next()?;
+            let (_, path) = line.split_once(" path ")?;
+            Some((id.parse().ok()?, path.to_string()))
+        })
+        .collect()
+}
+
+/// Instantanés et leur taille exclusive : celle que leur suppression libérerait au moins.
+///
+/// Le système courant a lui aussi un qgroup : seuls les sous-volumes marqués comme instantanés
+/// comptent.
+fn measure_snapshots(ctx: &DetectorContext<'_>) -> Result<Vec<SourceDetailItem>, Option<String>> {
+    let root = ctx.root.to_string_lossy();
+    let sizes = parse_qgroups(
+        &ctx.query("btrfs", &["qgroup", "show", "--raw", &root])?
+            .stdout,
+    );
+    let snapshots = parse_snapshots(
+        &ctx.query("btrfs", &["subvolume", "list", "-s", &root])?
+            .stdout,
+    );
+    let mut items: Vec<SourceDetailItem> = snapshots
+        .into_iter()
+        .filter_map(|(id, path)| {
+            let size = sizes.get(&id)?;
+            Some(SourceDetailItem {
+                label: path,
+                path: None,
+                allocated_bytes: size.exclusive,
+                apparent_bytes: size.referenced,
+            })
+        })
+        .collect();
+    items.sort_unstable_by_key(|item| std::cmp::Reverse(item.allocated_bytes));
+    Ok(items)
 }
 
 impl SourceDetector for BtrfsSnapshotsDetector {
@@ -222,36 +247,16 @@ impl SourceDetector for BtrfsSnapshotsDetector {
             return None;
         }
 
-        let mut items = Vec::new();
-        let mut total_exclusive = 0u64;
-        let mut total_referenced = 0u64;
-        let mut query_issue = None;
-        let root = ctx.root.to_string_lossy();
-        match ctx.query("btrfs", &["qgroup", "show", "--raw", &root]) {
-            Ok(out) => {
-                for q in parse_btrfs_qgroup_show(&out.stdout) {
-                    if q.qgroupid.starts_with("0/") {
-                        total_exclusive = total_exclusive.saturating_add(q.exclusive);
-                        total_referenced = total_referenced.saturating_add(q.referenced);
-                        items.push(SourceDetailItem {
-                            label: q.path.unwrap_or_else(|| format!("qgroup {}", q.qgroupid)),
-                            path: None,
-                            allocated_bytes: q.exclusive,
-                            apparent_bytes: q.referenced,
-                        });
-                    }
-                }
-            }
-            Err(issue) => query_issue = issue,
-        }
+        let (mut items, query_issue) = match measure_snapshots(ctx) {
+            Ok(items) => (items, None),
+            Err(issue) => (Vec::new(), issue),
+        };
         let measured_by_qgroups = !items.is_empty();
 
         let paths: Vec<PathBuf> = existing_paths.iter().map(|(_, p)| p.clone()).collect();
         if items.is_empty() {
             for (label, p) in &existing_paths {
                 let (alloc, app, _) = ctx.measure_path(p);
-                total_exclusive = total_exclusive.saturating_add(alloc);
-                total_referenced = total_referenced.saturating_add(app);
                 items.push(SourceDetailItem {
                     label: (*label).to_string(),
                     path: Some(p.clone()),
@@ -260,14 +265,15 @@ impl SourceDetector for BtrfsSnapshotsDetector {
                 });
             }
         }
+        let total = |size: fn(&SourceDetailItem) -> u64| items.iter().map(size).sum::<u64>();
 
         Some(SourceFinding {
             id: self.id().to_string(),
             name: "Snapshots btrfs".to_string(),
             program: "snapper / timeshift".to_string(),
             category: SourceCategory::System,
-            allocated_bytes: total_exclusive,
-            apparent_bytes: total_referenced,
+            allocated_bytes: total(|item| item.allocated_bytes),
+            apparent_bytes: total(|item| item.apparent_bytes),
             paths,
             items,
             recommended_action: Some("snapper cleanup number".to_string()),
@@ -275,7 +281,7 @@ impl SourceDetector for BtrfsSnapshotsDetector {
             confidence: Confidence::Certain,
             requires_root: true,
             notes: Some(if measured_by_qgroups {
-                "Taille exclusive mesurée par qgroups btrfs".to_string()
+                "Taille exclusive : l'espace que leur suppression libérerait au moins".to_string()
             } else {
                 let reason = query_issue.map_or(String::new(), |issue| format!(" ({issue})"));
                 format!(
@@ -347,11 +353,17 @@ mod tests {
 
     struct MockRunner;
     impl CommandRunner for MockRunner {
-        fn run(&self, program: &str, _args: &[&str]) -> Result<CommandOutput, CommandError> {
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, CommandError> {
             match program {
                 "journalctl" => Ok(CommandOutput {
                     status_code: 0,
                     stdout: "Archived and active journals take up 1.5G in the file system.\n"
+                        .to_string(),
+                    stderr: String::new(),
+                }),
+                "btrfs" if args[0] == "subvolume" => Ok(CommandOutput {
+                    status_code: 0,
+                    stdout: "ID 260 gen 90 cgen 80 top level 256 otime 2024-12-01 10:00:00 path .snapshots/1/snapshot\n"
                         .to_string(),
                     stderr: String::new(),
                 }),
@@ -402,6 +414,7 @@ qgroupid         rfer         excl
         assert_eq!(cd.items[0].label, "firefox");
 
         let btrfs = BtrfsSnapshotsDetector.detect(&ctx).unwrap();
-        assert_eq!(btrfs.allocated_bytes, 3_500_000_000);
+        assert_eq!(btrfs.allocated_bytes, 2_500_000_000, "sans le système");
+        assert_eq!(btrfs.items[0].label, ".snapshots/1/snapshot");
     }
 }

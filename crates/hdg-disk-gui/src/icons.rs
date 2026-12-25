@@ -5,7 +5,7 @@ use egui::{
     Vec2,
 };
 
-use crate::theme::{ACCENT, BG_CANVAS, BORDER_MODAL, BORDER_STRONG, TEXT_PRIMARY};
+use crate::theme::{ACCENT, TEXT_PRIMARY};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
@@ -22,20 +22,19 @@ pub enum Icon {
     Stop,
     Trash,
     Log,
-    Shield,
     Search,
     Warning,
     ChevronRight,
+    ChevronDown,
     Close,
     Copy,
     Drive,
-    Eject,
     Lock,
 }
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 22] = [
+    pub const ALL: [Icon; 21] = [
         Icon::Sources,
         Icon::Programs,
         Icon::Tree,
@@ -49,29 +48,24 @@ impl Icon {
         Icon::Stop,
         Icon::Trash,
         Icon::Log,
-        Icon::Shield,
         Icon::Search,
         Icon::Warning,
         Icon::ChevronRight,
+        Icon::ChevronDown,
         Icon::Close,
         Icon::Copy,
         Icon::Drive,
-        Icon::Eject,
         Icon::Lock,
     ];
 }
 
+const LOGO_RING: Color32 = Color32::from_rgb(60, 70, 79);
+
 /// Peint le logo : un disque dont un secteur est détaché, l'espace attribué à un programme.
 /// Même dessin que `packaging/arch/hdg-disk.svg`.
 pub fn draw_logo(painter: &Painter, rect: Rect) {
-    let side = rect.width();
-    painter.rect_filled(rect, CornerRadius::same(9), BG_CANVAS);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(9),
-        Stroke::new(1.0, BORDER_STRONG),
-        StrokeKind::Inside,
-    );
+    // Sans le cadre de l'icône d'application, le disque occupe toute la place.
+    let side = rect.width() * 1.45;
 
     let arc = |center: Pos2, from_deg: f32, to_deg: f32| -> Vec<Pos2> {
         (0..=32)
@@ -85,7 +79,7 @@ pub fn draw_logo(painter: &Painter, rect: Rect) {
     let center = rect.center();
     painter.add(Shape::line(
         arc(center, 8.0, 262.0),
-        Stroke::new(width, BORDER_MODAL),
+        Stroke::new(width, LOGO_RING),
     ));
     let detached = center + Vec2::new(0.045, -0.045) * side;
     painter.add(Shape::line(
@@ -263,22 +257,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([p(0.18, 0.50), p(0.82, 0.50)], stroke);
             painter.line_segment([p(0.18, 0.72), p(0.62, 0.72)], stroke);
         }
-        Icon::Shield => {
-            let pts = vec![
-                p(0.50, 0.14),
-                p(0.80, 0.26),
-                p(0.77, 0.57),
-                p(0.50, 0.86),
-                p(0.23, 0.57),
-                p(0.20, 0.26),
-            ];
-            painter.add(Shape::convex_polygon(
-                pts.clone(),
-                color.gamma_multiply(0.14),
-                Stroke::NONE,
-            ));
-            painter.add(Shape::closed_line(pts, stroke));
-        }
         Icon::Search => {
             let center = p(0.43, 0.43);
             let radius = rect.width() * 0.24;
@@ -300,6 +278,10 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([p(0.36, 0.22), p(0.66, 0.50)], stroke);
             painter.line_segment([p(0.66, 0.50), p(0.36, 0.78)], stroke);
         }
+        Icon::ChevronDown => {
+            painter.line_segment([p(0.22, 0.36), p(0.50, 0.66)], stroke);
+            painter.line_segment([p(0.50, 0.66), p(0.78, 0.36)], stroke);
+        }
         Icon::Close => {
             painter.line_segment([p(0.24, 0.24), p(0.76, 0.76)], stroke);
             painter.line_segment([p(0.76, 0.24), p(0.24, 0.76)], stroke);
@@ -310,11 +292,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.rect_stroke(body, CornerRadius::same(3), stroke, StrokeKind::Middle);
             painter.line_segment([p(0.12, 0.54), p(0.88, 0.54)], stroke);
             painter.circle_filled(p(0.73, 0.65), (w * 0.7).max(1.1), color);
-        }
-        Icon::Eject => {
-            let arrow = vec![p(0.50, 0.20), p(0.82, 0.58), p(0.18, 0.58)];
-            painter.add(Shape::closed_line(arrow, stroke));
-            painter.line_segment([p(0.18, 0.78), p(0.82, 0.78)], stroke);
         }
         Icon::Lock => {
             let body = Rect::from_min_max(p(0.22, 0.46), p(0.78, 0.84));
@@ -345,6 +322,6 @@ mod tests {
 
     #[test]
     fn all_icons_defined() {
-        assert_eq!(Icon::ALL.len(), 22);
+        assert_eq!(Icon::ALL.len(), 21);
     }
 }

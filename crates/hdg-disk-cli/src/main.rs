@@ -1,5 +1,7 @@
 //! Interface en ligne de commande `hdg-disk`.
 
+#[macro_use]
+mod output;
 mod volumes;
 
 use std::path::{Path, PathBuf};
@@ -15,12 +17,11 @@ use hdg_disk_core::{
 };
 use hdg_disk_helper::{HelperClient, load_observed_creators};
 use hdg_disk_index::{
-    HistoryStore, IndexPaths, load_attribution_cache, load_pacman_db_smart, save_attribution_cache,
-    save_pacman_cache, save_snapshot,
+    HistoryStore, IndexPaths, load_attribution_cache, load_pacman_db_smart, save_pacman_cache,
 };
 use hdg_disk_sources::{
     ActionLog, CleanupRequest, DetectorContext, LiveIoMonitor, PacmanDb, SystemCommandRunner,
-    XdgResolver, attribute_tree, execute_action, list_catalog, run_all_detectors, simulate_action,
+    analyze_tree, execute_action, list_catalog, run_all_detectors, simulate_action,
 };
 
 #[derive(Parser, Debug)]
@@ -284,7 +285,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("Erreur : {err:#}");
+            err!("Erreur : {err:#}");
             ExitCode::FAILURE
         }
     }
@@ -329,18 +330,8 @@ fn run() -> Result<()> {
             let mut tree = scan(&opts, None)?;
             if save {
                 let pacman = load_pacman_db_smart(&idx_paths);
-                let runner = SystemCommandRunner::default();
-                let ctx =
-                    DetectorContext::system(tree.root_path.clone(), &pacman, Some(&tree), &runner);
-                let findings = run_all_detectors(&ctx);
-                let home = ctx.home.clone();
-                let xdg = XdgResolver::load(&home, &pacman);
-                let mut history = HistoryStore::open(&idx_paths.history_db_path)?;
-                let observed = load_observed_creators();
-                let report = attribute_tree(&mut tree, &pacman, &findings, &xdg, &observed);
-                save_snapshot(&tree, &idx_paths.snapshot_path_for(&tree.root_path))?;
-                save_attribution_cache(&report, &idx_paths.attribution_path_for(&tree.root_path))?;
-                history.record_scan(&tree, &report, 4)?;
+                let (_, report) = analyze_tree(&mut tree, &pacman, &load_observed_creators());
+                idx_paths.save_scan(&tree, &report)?;
             }
 
             if json_ncdu {
@@ -364,7 +355,7 @@ fn run() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
                 return Ok(());
             }
-            println!(
+            out!(
                 "hdg-disk — {} ({} en {} ms | {} inodes, {} liens durs dédupliqués, {} erreurs)",
                 tree.root_path.display(),
                 format_bytes(root.allocated_bytes),
@@ -373,7 +364,7 @@ fn run() -> Result<()> {
                 tree.hardlinks_deduped,
                 tree.errors.len(),
             );
-            println!(
+            out!(
                 "Alloué : {} | Apparent : {}\n",
                 format_bytes(root.allocated_bytes),
                 format_bytes(root.apparent_bytes),
@@ -381,13 +372,16 @@ fn run() -> Result<()> {
 
             let dirs = tree.top_directories(depth, top);
             let total = root.allocated_bytes.max(1) as f64;
-            println!(
+            out!(
                 "{:<12} {:<12} {:<6} {:<20} Chemin",
-                "Alloué", "Apparent", "Part", "Barre"
+                "Alloué",
+                "Apparent",
+                "Part",
+                "Barre"
             );
             for d in dirs {
                 let ratio = d.allocated_bytes as f64 / total;
-                println!(
+                out!(
                     "{:<12} {:<12} {:>5.1}% {} {}",
                     format_bytes(d.allocated_bytes),
                     format_bytes(d.apparent_bytes),
@@ -409,17 +403,19 @@ fn run() -> Result<()> {
             }
 
             let total: u64 = findings.iter().map(|f| f.allocated_bytes).sum();
-            println!(
+            out!(
                 "Sources Arch détectées : {} ({} au total)\n",
                 findings.len(),
                 format_bytes(total)
             );
-            println!(
+            out!(
                 "{:<12} {:<14} {:<34} Action",
-                "Alloué", "Catégorie", "Source"
+                "Alloué",
+                "Catégorie",
+                "Source"
             );
             for f in &findings {
-                println!(
+                out!(
                     "{:<12} {:<14} {:<34} {}",
                     format_bytes(f.allocated_bytes),
                     f.category.label_fr(),
@@ -450,14 +446,7 @@ fn run() -> Result<()> {
                 opts.one_file_system = one_file_system;
                 let mut tree = scan(&opts, None)?;
                 let pacman = load_pacman_db_smart(&idx_paths);
-                let runner = SystemCommandRunner::default();
-                let ctx =
-                    DetectorContext::system(tree.root_path.clone(), &pacman, Some(&tree), &runner);
-                let findings = run_all_detectors(&ctx);
-                let home = ctx.home.clone();
-                let xdg = XdgResolver::load(&home, &pacman);
-                let observed = load_observed_creators();
-                attribute_tree(&mut tree, &pacman, &findings, &xdg, &observed)
+                analyze_tree(&mut tree, &pacman, &load_observed_creators()).1
             };
 
             if json {
@@ -465,20 +454,23 @@ fn run() -> Result<()> {
                 return Ok(());
             }
 
-            println!(
+            out!(
                 "Attribution par programme — {} ({} alloués | {} orphelins)\n",
                 canonical.display(),
                 format_bytes(report.total_allocated_bytes),
                 format_bytes(report.orphan_bytes),
             );
-            println!(
+            out!(
                 "{:<12} {:<7} {:<20} {:<10} Programme",
-                "Alloué", "Part", "Couche", "Confiance"
+                "Alloué",
+                "Part",
+                "Couche",
+                "Confiance"
             );
             let total = report.total_allocated_bytes.max(1) as f64;
             for p in report.programs.iter().take(top) {
                 let pct = p.allocated_bytes as f64 / total * 100.0;
-                println!(
+                out!(
                     "{:<12} {:>5.1}%  {:<20} {:<10} {}",
                     format_bytes(p.allocated_bytes),
                     pct,
@@ -489,7 +481,7 @@ fn run() -> Result<()> {
             }
             if report.orphan_bytes > 0 {
                 let pct = report.orphan_bytes as f64 / total * 100.0;
-                println!(
+                out!(
                     "{:<12} {:>5.1}%  {:<20} {:<10} Orphelin",
                     format_bytes(report.orphan_bytes),
                     pct,
@@ -513,16 +505,16 @@ fn run() -> Result<()> {
                 return Ok(());
             }
 
-            println!(
+            out!(
                 "Croissance sur {} : scan #{} -> #{} ({})\n",
                 canonical.display(),
                 old.scan_id,
                 new.scan_id,
                 format_signed_bytes(summary.dir_diff.total_delta_allocated),
             );
-            println!("Par programme :");
+            out!("Par programme :");
             for od in summary.owner_diffs.iter().take(top) {
-                println!(
+                out!(
                     "  {:<28} {:<20} {:>12} (maintenant {})",
                     od.owner,
                     od.layer.label_fr(),
@@ -530,9 +522,9 @@ fn run() -> Result<()> {
                     format_bytes(od.new_allocated),
                 );
             }
-            println!("\nPar répertoire :");
+            out!("\nPar répertoire :");
             for dd in summary.dir_diff.entries.iter().take(top) {
-                println!(
+                out!(
                     "  {:>12}  {} (maintenant {})",
                     format_signed_bytes(dd.delta_allocated),
                     dd.path,
@@ -548,7 +540,7 @@ fn run() -> Result<()> {
                 &idx_paths.pacman_cache_path
             };
             save_pacman_cache(&db, target)?;
-            println!(
+            out!(
                 "Index pacman rafraîchi ({}) : {} paquets, {} chemins, {} orphelins.",
                 target.display(),
                 db.packages.len(),
@@ -562,14 +554,14 @@ fn run() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
-            println!(
+            out!(
                 "Fichiers supprimés encore ouverts : {} ({}, {} PIDs illisibles sans root)",
                 report.files.len(),
                 format_bytes(report.total_allocated_bytes),
                 report.unreadable_pids
             );
             for f in report.files.iter().take(30) {
-                println!(
+                out!(
                     "  PID {:<7} {:<16} {:<10} {}",
                     f.pid,
                     f.comm,
@@ -589,12 +581,15 @@ fn run() -> Result<()> {
             permanent,
         } => {
             if list || action.is_none() {
-                println!(
+                out!(
                     "{:<24} {:<12} {:<10} {:<6} Description",
-                    "Action", "Niveau", "Réversible", "Root"
+                    "Action",
+                    "Niveau",
+                    "Réversible",
+                    "Root"
                 );
                 for spec in list_catalog() {
-                    println!(
+                    out!(
                         "{:<24} {:<12} {:<10} {:<6} {}",
                         spec.id_str,
                         spec.safety.label_fr(),
@@ -616,9 +611,9 @@ fn run() -> Result<()> {
             let pacman = load_pacman_db_smart(&idx_paths);
             let sim = simulate_action(&req, &pacman)?;
 
-            println!("Action   : {} [{}]", sim.title, sim.safety.label_fr());
-            println!("Commande : {}", sim.exact_command);
-            println!(
+            out!("Action   : {} [{}]", sim.title, sim.safety.label_fr());
+            out!("Commande : {}", sim.exact_command);
+            out!(
                 "{} : {} | Réversible : {} | Root requis : {}",
                 if sim.moves_to_trash {
                     "Récupérable au vidage"
@@ -630,14 +625,14 @@ fn run() -> Result<()> {
                 if sim.requires_root { "Oui" } else { "Non" },
             );
             if !sim.details.trim().is_empty() {
-                println!("Détails  :\n{}", sim.details.trim());
+                out!("Détails  :\n{}", sim.details.trim());
             }
             if let Some(warn) = &sim.active_process_warning {
-                println!("ALERTE   : {warn}");
+                out!("ALERTE   : {warn}");
             }
 
             if dry_run || !execute {
-                println!("\n(Simulation uniquement — ajoutez `--execute` pour appliquer)");
+                out!("\n(Simulation uniquement — ajoutez `--execute` pour appliquer)");
                 return Ok(());
             }
 
@@ -649,7 +644,7 @@ fn run() -> Result<()> {
                 std::io::stdin().read_line(&mut answer)?;
                 let a = answer.trim().to_lowercase();
                 if a != "o" && a != "oui" && a != "y" && a != "yes" {
-                    println!("Annulé.");
+                    out!("Annulé.");
                     return Ok(());
                 }
             }
@@ -662,14 +657,14 @@ fn run() -> Result<()> {
                 execute_action(&req, &pacman, &log)?
             };
 
-            println!(
+            out!(
                 "\nRésultat : {} (espace libéré : {})\n{}",
                 if res.success { "Succès" } else { "Échec" },
                 format_optional_bytes(res.bytes_freed),
                 res.message
             );
             if let Some(warning) = &res.audit_warning {
-                eprintln!("ALERTE   : {warning}");
+                err!("ALERTE   : {warning}");
             }
             if !res.success {
                 std::process::exit(1);
@@ -696,16 +691,16 @@ fn run() -> Result<()> {
             for i in 0..iterations {
                 std::thread::sleep(std::time::Duration::from_secs(interval.max(1)));
                 let snap = monitor.sample();
-                println!(
+                out!(
                     "=== Relevé #{} (cgroups: {}, procs: {}, illisibles: {}) ===",
                     i + 1,
                     snap.cgroups.len(),
                     snap.procs.len(),
                     snap.unreadable_procs
                 );
-                println!("Top applications (cgroups v2) :");
+                out!("Top applications (cgroups v2) :");
                 for cg in snap.cgroups.iter().take(8) {
-                    println!(
+                    out!(
                         "  {:<24} W: {:<12} R: {:<12} (cumul W: {})",
                         cg.name,
                         format_rate(cg.write_bytes_per_sec),
@@ -713,9 +708,9 @@ fn run() -> Result<()> {
                         format_bytes(cg.write_bytes_total),
                     );
                 }
-                println!("Top processus (/proc/<pid>/io) :");
+                out!("Top processus (/proc/<pid>/io) :");
                 for pr in snap.procs.iter().take(8) {
-                    println!(
+                    out!(
                         "  PID {:<7} {:<16} W: {:<12} R: {:<12}",
                         pr.pid,
                         pr.comm,
@@ -725,15 +720,15 @@ fn run() -> Result<()> {
                 }
                 if let Some(ref client) = helper
                     && let Ok(events) = client.recent_fanotify_events(last_seq)
-                    && !events.is_empty()
+                    && let Some(last) = events.last()
                 {
-                    println!("Événements fanotify récents :");
-                    for ev in events.iter().take(10) {
-                        last_seq = last_seq.max(ev.seq);
-                        println!("  [{}] {} ({}) -> {}", ev.kind, ev.comm, ev.owner, ev.path);
+                    last_seq = last.seq;
+                    out!("Événements fanotify récents :");
+                    for ev in events.iter().rev().take(10).rev() {
+                        out!("  [{}] {} ({}) -> {}", ev.kind, ev.comm, ev.owner, ev.path);
                     }
                 }
-                println!();
+                out!();
             }
         }
     }
